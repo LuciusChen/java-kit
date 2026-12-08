@@ -159,6 +159,15 @@ These homes are searched after the platform registry, `JAVA_HOME' and PATH."
   :type 'string
   :group 'java-kit)
 
+(defcustom java-kit-build-arguments nil
+  "Additional arguments for Maven or Gradle project builds.
+
+Each string is one argument, passed before the task.  Set this per project
+in .dir-locals.el for profiles, properties, or a settings file.  It applies
+to build-tool tests and Spring Boot/Tomcat builds as well."
+  :type '(repeat string)
+  :group 'java-kit)
+
 (defcustom java-kit-main-arguments nil
   "Program arguments passed by `java-kit-run-main'."
   :type '(repeat string)
@@ -939,11 +948,13 @@ ENVIRONMENT defaults to `process-environment'."
     (unless build-system
       (user-error "No Maven or Gradle build found for %s"
                   (plist-get context :name)))
-    (cond
-     ((and wrapper (file-executable-p wrapper)) (list wrapper))
-     (wrapper (list "sh" wrapper))
-     ((eq build-system 'maven) '("mvn"))
-     ((eq build-system 'gradle) '("gradle")))))
+    (append
+     (cond
+      ((and wrapper (file-executable-p wrapper)) (list wrapper))
+      (wrapper (list "sh" wrapper))
+      ((eq build-system 'maven) '("mvn"))
+      ((eq build-system 'gradle) '("gradle")))
+     java-kit-build-arguments)))
 
 (defun java-kit--command-available-p (program)
   "Return non-nil when PROGRAM can be executed."

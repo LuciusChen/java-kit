@@ -2315,5 +2315,103 @@ A nil MAIN-CLASS gives a manifest without launcher; `none' omits the manifest."
       (should (equal (expand-file-name "service-tests.jar" target)
                      (java-kit-app--spring-boot-jar context))))))
 
+(ert-deftest java-kit-test-build-options-reach-build-and-test ()
+  (dolist (system '(maven gradle))
+    (java-kit-test--with-temp-directory root
+      (let ((default-directory (file-name-as-directory root))
+            (options '("-Dprofile=dev" "-Dlabel=two words" "-Dname=O'Reilly"))
+            build)
+        (java-kit-test--write-file
+         (expand-file-name (if (eq system 'maven) "pom.xml" "build.gradle") root))
+        (java-kit-test--write-file
+         (expand-file-name (if (eq system 'maven) "mvnw" "gradlew") root)
+         "#!/bin/sh\nprintf '%s\\n' \"$@\" > args.txt\n" #o755)
+        (unwind-protect
+            (cl-letf (((symbol-function 'java-kit-project-process-environment)
+                       (lambda (_) process-environment)))
+              (with-temp-buffer
+                (setq default-directory (file-name-as-directory root))
+                (setq-local java-kit-build-arguments options)
+                (dolist (task '("clean" "test"))
+                  (setq build (if (equal task "test")
+                                  (java-kit-test)
+                                (java-kit-build task)))
+                  (should (java-kit-test--wait-for
+                           (lambda () (not (get-buffer-process build)))))
+                  (should (equal (append options (list task))
+                                 (with-temp-buffer
+                                   (insert-file-contents (expand-file-name "args.txt" root))
+                                   (split-string (buffer-string) "\n" t)))))))
+          (when (buffer-live-p build) (kill-buffer build)))))))
+
+(ert-deftest java-kit-test-app-build-options-and-task-overrides ()
+  (java-kit-test--with-temp-directory root
+    (let* ((wrapper (java-kit-test--write-file
+                     (expand-file-name "wrapper" root) "#!/bin/sh\n" #o755))
+           (java-kit-build-arguments '("-Dprofile=dev"))
+           (java-kit-spring-boot-build-task nil)
+           (java-kit-tomcat-build-task nil)
+           calls)
+      (dolist (system '(maven gradle))
+        (let ((context (list :name "app" :root root :module-root root
+                             :build-system system :wrapper wrapper)))
+          (cl-letf (((symbol-function 'java-kit-project-context) (lambda (&rest _) context))
+                    ((symbol-function 'java-kit-app--live-service) (lambda (&rest _) nil))
+                    ((symbol-function 'java-kit-app--tomcat-home) (lambda (_) root))
+                    ((symbol-function 'java-kit-app--tomcat-base) (lambda (&rest _) root))
+                    ((symbol-function 'java-kit-app--start-process)
+                     (lambda (_context kind command &rest _)
+                       (push (cons kind command) calls))))
+            (dolist (custom '(nil t))
+              (setq java-kit-spring-boot-build-task (and custom "assemble -Pboot")
+                    java-kit-tomcat-build-task (and custom "customWar -Pweb")
+                    calls nil)
+              (java-kit-spring-boot-run)
+              (java-kit-tomcat-deploy)
+              (should (equal (append (list wrapper "-Dprofile=dev")
+                                     (if custom '("assemble" "-Pboot")
+                                       (if (eq system 'maven) '("package" "-DskipTests")
+                                         '("bootJar" "-x" "test"))))
+                             (cdr (assq 'spring-build calls))))
+              (should (equal (append (list wrapper "-Dprofile=dev")
+                                     (if custom '("customWar" "-Pweb")
+                                       (if (eq system 'maven) '("package" "-DskipTests")
+                                         '("war" "-x" "test"))))
+                             (cdr (assq 'tomcat-build calls)))))))))))
+
+(ert-deftest java-kit-test-app-artifact-paths-override-discovery ()
+  (java-kit-test--with-temp-directory root
+    (let* ((context (list :module-root root :build-system 'maven))
+           (jar (java-kit-test--write-file (expand-file-name "dist/custom.jar" root)))
+           (war (java-kit-test--write-file (expand-file-name "dist/custom.war" root) "chosen"))
+           (base (expand-file-name "tomcat" root))
+           (java-kit-tomcat-context-name "ROOT")
+           (java-kit-spring-boot-jar "dist/custom.jar")
+           (java-kit-tomcat-war "dist/custom.war")
+           launched)
+      (make-directory (expand-file-name "webapps" base) t)
+      (java-kit-test--write-file (expand-file-name "target/newer.war" root) "wrong")
+      (cl-letf (((symbol-function 'java-kit-app--spring-command)
+                 (lambda (_context file _debug) (setq launched file) '("java")))
+                ((symbol-function 'java-kit-app--start-process) #'ignore))
+        (java-kit-app--start-spring context nil (current-buffer)))
+      (should (equal jar launched))
+      (let ((destination (java-kit-app--deploy-war context base)))
+        (should (equal (expand-file-name "webapps/ROOT.war" base) destination))
+        (should (equal "chosen" (with-temp-buffer
+                                  (insert-file-contents destination) (buffer-string)))))
+      ;; Absolute paths work even with a different module root.
+      (let ((java-kit-spring-boot-jar jar)
+            (java-kit-tomcat-war war)
+            (other (list :module-root (expand-file-name "other" root))))
+        (should (equal jar (java-kit-app--spring-boot-jar other)))
+        (should (equal war (java-kit-app--war other))))
+      ;; An invalid explicit path must not select a different artifact.
+      (dolist (bad '("dist/missing.jar" "dist/"))
+        (let ((java-kit-spring-boot-jar bad)
+              (java-kit-tomcat-war bad))
+          (should-error (java-kit-app--spring-boot-jar context) :type 'user-error)
+          (should-error (java-kit-app--war context) :type 'user-error))))))
+
 (provide 'java-kit-test)
 ;;; java-kit-test.el ends here

@@ -1,12 +1,12 @@
 # java-kit
 
-Project-aware Java development for Emacs, Eglot, JDTLS, Dape, Spring Boot, and Tomcat.
+Java development tools for Emacs, using Eglot with JDTLS and Dape for debugging.
 
-`java-kit` is a clean replacement for the local `eglot-java` fork and `java-server`. It preserves their useful workflows while removing dependency-private Eglot calls, global JDK mutation, global JVM discovery, blocking sleeps, and shared single-project process state.
+Build Maven and Gradle projects, run main classes and JUnit tests, create Java files, and manage Spring Boot and Tomcat processes from Emacs.
 
-## Coverage
+## Commands
 
-| Previous outcome | `java-kit` replacement |
+| Task | Command or feature |
 | --- | --- |
 | Register and configure JDTLS | `java-kit-mode`, `java-kit-eglot-register` |
 | Install or upgrade JDTLS | `java-kit-install-jdtls` |
@@ -25,8 +25,6 @@ Project-aware Java development for Emacs, Eglot, JDTLS, Dape, Spring Boot, and T
 | Replace changed classes in a Java debug session | automatic build events or `java-kit-hot-replace` |
 | View managed service state | `java-kit-app-status` and the mode-line summary |
 
-This is functional coverage, not an API-compatible fork: old command names and unsafe global behaviors are intentionally not aliased.
-
 ## Requirements
 
 - Emacs 30.1 or newer
@@ -40,15 +38,7 @@ The [Eclipse JDTLS project](https://github.com/eclipse-jdtls/eclipse.jdt.ls) doc
 
 ## Installation
 
-For this local checkout:
-
-```emacs-lisp
-(use-package java-kit
-  :load-path "~/repos/java-kit"
-  :hook ((java-mode java-ts-mode) . java-kit-mode))
-```
-
-After publishing the repository:
+With straight.el:
 
 ```emacs-lisp
 (use-package java-kit
@@ -56,7 +46,15 @@ After publishing the repository:
   :hook ((java-mode java-ts-mode) . java-kit-mode))
 ```
 
-The main library declares lazy autoloads for the debugging, application, installer, and scaffolding modules, so loading `java-kit.el` does not start servers, processes, downloads, or network requests.
+Or from a local checkout (adjust the path):
+
+```emacs-lisp
+(use-package java-kit
+  :load-path "~/repos/java-kit"
+  :hook ((java-mode java-ts-mode) . java-kit-mode))
+```
+
+Opening a Java buffer enables `java-kit-mode` and starts Eglot. Set `java-kit-auto-start-eglot` to nil if you prefer to start Eglot manually.
 
 ## Tool installation
 
@@ -66,7 +64,7 @@ Tool downloads are always explicit:
 - `M-x java-kit-install-junit` installs or upgrades the newest stable Java 8-compatible JUnit Platform 1.x release
 - `M-x java-kit-tools-status` shows recorded installed versions
 
-Both installers stage downloads beside their destinations and verify published SHA-256 checksums before replacement. The JDTLS archive downloads in the background, so Emacs stays usable; the result is reported in the echo area, a second installation is refused while one runs, and a failed or abandoned download (`java-kit-install-download-timeout`, default 600 seconds) leaves the installed copy untouched. Use a prefix argument to force reinstallation of the same version.
+Both installers verify SHA-256 checksums before replacing an installation. JDTLS downloads run in the background and time out after `java-kit-install-download-timeout` seconds (default 600); a failed download leaves the existing installation intact. Use a prefix argument to reinstall the same version.
 
 To follow JUnit's newest major instead of the Java 8-compatible line:
 
@@ -109,7 +107,7 @@ For project processes, `java-kit` checks an interactive per-module choice, an ex
 1. `.java-version`
 2. `.tool-versions`
 3. `.sdkmanrc`
-4. Maven compiler properties or `maven-compiler-plugin` configuration, read from the module POM and then from local parent POMs through `<relativePath>` (default `../pom.xml`; an empty one, or a POM whose artifactId, groupId or version does not match the declared parent, ends the search), with module values overriding parent values and, as in Maven, explicit compiler plugin settings beating the `maven.compiler.*` properties and `release` beating `source` and `target`; a parent's plugin marked `<inherited>false</inherited>` is ignored
+4. Maven compiler settings in the module POM and its local parents: explicit plugin settings take precedence over compiler properties, and `release` over `source` and `target`
 5. common Gradle toolchain and source-compatibility syntax
 
 On macOS, project versions are resolved through `/usr/libexec/java_home`; on Linux, installed homes under `/usr/lib/jvm` are considered. JDKs outside those registries are found through `java-kit-jdk-search-patterns`, which by default covers Homebrew `openjdk`, SDKMAN, asdf, mise, and `~/.jdks`; they are searched after `JAVA_HOME` and the `java` on PATH. `M-x java-kit-select-project-jdk` records a choice only for the current build module, and `C-u M-x java-kit-select-project-jdk` clears it.
@@ -134,7 +132,7 @@ Launcher JVM arguments, initialization options, workspace location, and extensio
 
 Each project gets a JDTLS data directory derived from its complete project path, so equal directory basenames do not collide. Project JDK settings are sent to JDTLS without changing the JDK that launches JDTLS.
 
-The Java Debug adapter runs inside the modern JDTLS tool JVM; Dape itself does not launch Java. For Main and JUnit launch sessions, java-kit sends the resolved project `bin/java` as Java Debug's `javaExec`, so a Java 21 adapter can launch and debug a Java 8 target. Attach sessions do not select or replace the target runtime—they connect to the existing JVM over JDWP. See the [Microsoft Java Debug configuration](https://github.com/microsoft/vscode-java-debug/blob/main/Configuration.md) for the launch and attach protocol fields.
+The Java Debug adapter runs inside JDTLS. Main and JUnit debug sessions launch the application with the project JDK; attach sessions connect to an existing JVM over JDWP. See the [Microsoft Java Debug configuration](https://github.com/microsoft/vscode-java-debug/blob/main/Configuration.md) for launch and attach options.
 
 `java-kit-eglot-register` also registers the `jdt://` file handler. Dependency class contents requested through `java/classFileContents` are cached as read-only Java files. Use `java-kit-clear-class-cache` to remove that cache, or `java-kit-jdt-uri-unregister` to remove the handler.
 
@@ -147,6 +145,28 @@ The Java Debug adapter runs inside the modern JDTLS tool JVM; Dape itself does n
 - `M-x java-kit-project-refresh` asks JDTLS to reload the build file and rebuild its workspace model
 
 Module wrappers take precedence over project-root wrappers, which take precedence over global tools. Commands run from the nearest build-module root while JDTLS workspace identity remains tied to the project root.
+
+Use these options when a project's build needs additional arguments, a different packaging task, or an explicit output file:
+
+| Option | Default behavior |
+| --- | --- |
+| `java-kit-build-arguments` | No extra arguments; applies to `java-kit-build`, build-tool tests, and Spring Boot/Tomcat builds |
+| `java-kit-spring-boot-build-task` | Maven `package -DskipTests` or Gradle `bootJar -x test` |
+| `java-kit-tomcat-build-task` | Maven `package -DskipTests` or Gradle `war -x test` |
+| `java-kit-spring-boot-jar` | Find the newest runnable JAR in `target` or `build/libs` |
+| `java-kit-tomcat-war` | Find the newest WAR in `target` or `build/libs` |
+
+For example, a Maven project that produces `dist/app.war` can use this `.dir-locals.el`:
+
+```emacs-lisp
+((nil . ((java-kit-build-arguments . ("-Pdev"))
+         (java-kit-tomcat-build-task . "clean package -DskipTests")
+         (java-kit-tomcat-war . "dist/app.war"))))
+```
+
+Each build argument is a separate string, passed before the task. A custom task replaces the default task and its flags. Artifact paths can be absolute or relative to the current module; a missing or unreadable file produces an error. Set an option to nil to restore its default.
+
+These options apply to command-line builds. JDTLS uses its own project-import and incremental-build settings.
 
 Program, JVM, and environment arguments are configurable without shell interpolation or global environment changes:
 
@@ -162,11 +182,13 @@ Focused JUnit runs require `java-kit-junit-console-jar`; install it explicitly w
 
 ## Debug launch preparation
 
-`java-kit-debug-main` resolves the current file's main classes and their actual JDTLS project names; multiple entry points prompt for a choice. Both main and test debug launches explicitly use the resolved project JDK, preserve configured environment variables, and use `integratedTerminal` so the program can read standard input. Set `java-kit-debug-console` to `"internalConsole"` for output in Dape's REPL instead.
+`java-kit-debug-main` finds main classes in the current file and asks you to choose if there is more than one. Main and JUnit debug sessions use `integratedTerminal` so the program can read standard input. Set `java-kit-debug-console` to `"internalConsole"` for output in Dape's REPL instead.
 
-Before a java-kit launch command starts Dape, it saves modified file buffers in the project and requests an asynchronous JDTLS incremental build. Only a `SUCCEED` response starts the adapter; compile errors, cancellation and timeouts prevent launch. Editing while the build is pending does not cancel the launch: it uses the compiled classes and reports that unsaved edits are not included. Closing or renaming the originating source buffer cancels with a message. The default `java-kit-debug-build-timeout` is 120 seconds. Set `java-kit-debug-build-before-launch` to nil only when compilation is managed separately. Attach sessions do not rebuild the target JVM.
+Before launching, java-kit saves modified project files and asks JDTLS to compile. A failed, cancelled, or timed-out build prevents launch. The default `java-kit-debug-build-timeout` is 120 seconds. Set `java-kit-debug-build-before-launch` to nil if you compile separately. Attach sessions skip this build step.
 
-Dape restart reuses the resolved launch options and obtains a fresh adapter port. Run the java-kit launch command again to rebuild and resolve changed launch settings. Each build module has at most one active java-kit Dape session; stop or restart it before launching another for that module. While a java-kit session is being prepared or initialized, another java-kit start is rejected. Initialization timeout releases its resources, closes an associated Dape connection and rejects any delayed launch or attach request.
+You can keep editing while the build runs, but unsaved edits will not be included in the launched program. Closing or renaming the source buffer cancels the pending launch.
+
+Dape restart reuses the previous launch options. Run the java-kit launch command again to rebuild or apply changed settings. Each module can have one active java-kit debug session, and only one new session can initialize at a time. A session that times out during initialization is closed.
 
 ## Creating files and projects
 
@@ -178,7 +200,9 @@ The remote integrations follow the providers' documented generators: [Spring Ini
 
 ## Spring Boot, Tomcat, and Dape
 
-`java-kit-spring-boot-run` builds with Maven `package -DskipTests` or Gradle `bootJar -x test`, then starts the newest JAR that declares a `Main-Class` (so `-sources`, `-javadoc` and `-tests` JARs are skipped by content rather than by name; `-plain` and `-original` are skipped by name) with the resolved project JDK. The stop and restart commands affect only the process recorded for the current module. Stopping sends SIGTERM so the application runs its shutdown hooks (Spring's graceful shutdown, `@PreDestroy`, connection pool closing); a process still running after `java-kit-app-stop-timeout` seconds (default 10) is killed. Restart starts the new process only after the old one has exited, in the buffer that requested it; if that buffer is closed meanwhile, the pending restart is skipped rather than using another project's settings.
+`java-kit-spring-boot-run` builds the module and launches its JAR with the project JDK. By default, it runs Maven `package -DskipTests` or Gradle `bootJar -x test`, then selects the newest JAR with a `Main-Class`, excluding `-plain` and `-original` JARs. Use `java-kit-spring-boot-build-task` and `java-kit-spring-boot-jar` to override those defaults.
+
+Stop and restart affect the process started for the current module. Stopping sends SIGTERM and waits up to `java-kit-app-stop-timeout` seconds (default 10) before killing a process that has not exited. Restart waits for the old process to exit and uses the requesting buffer's project settings; closing that buffer cancels the restart.
 
 Tomcat is detected from `CATALINA_HOME`, `catalina.sh` on `PATH`, or an unambiguous conventional macOS/Linux installation. Homebrew keeps configuration under `etc/tomcat@9`, but the installation home is its `libexec` directory:
 
@@ -204,15 +228,13 @@ Tomcat's runtime JDK is independent from the application's compilation JDK. This
 
 Arch Linux's `tomcat9` package is detected under `/usr/share/tomcat9`; its top-level configuration files are copied from the package's `/etc/tomcat9` target into the project base. The Emacs user must be able to read those files. Arch normally grants this through the `tomcat9` group (`sudo usermod -aG tomcat9 "$USER"`, followed by a new login). Per-Host context descriptors and the package-owned `/var/lib/tomcat9/webapps` are not copied or modified by default.
 
-Both `java-kit-tomcat-deploy` and `java-kit-tomcat-restart` build the current WAR, stop the tracked Tomcat after a successful build (gracefully, as described above, and waiting for it to exit), reset only the managed base's deployment state, copy the configured WAR, and start the home's `catalina.sh run` as a tracked foreground process. Switching projects on the same port stops only the conflicting java-kit-managed Tomcat. The commands never use `pgrep` or kill an unrelated JVM. Set `java-kit-tomcat-base` to nil only when intentionally using `CATALINA_BASE` or the installation home directly.
+`java-kit-tomcat-deploy` and `java-kit-tomcat-restart` build the WAR, wait for the managed Tomcat process to stop, clear the managed base's previous deployment, copy the WAR, and start Tomcat. A failed build leaves the running server alone. Switching projects on the same port stops the conflicting java-kit-managed Tomcat. Set `java-kit-tomcat-base` to nil to use `CATALINA_BASE` or the installation home directly.
 
 Use a prefix argument with Spring Boot run or Tomcat deploy/restart to enable JDWP. `java-kit-app-auto-debug-attach` attaches Dape after the readiness message by default; set it to nil to opt out. `java-kit-dape-attach` can also attach manually to any listening JDWP port through the JDTLS Java Debug adapter.
 
-For Dape launch commands, the JDTLS debug-adapter transport port and the target JVM's JDWP port remain distinct. This fixes the port conflation in the old server package.
+For Dape launch commands, the JDTLS debug-adapter transport port and the target JVM's JDWP port are separate.
 
 Hot Code Replace is controlled by `java-kit-hot-code-replace-mode`: `auto` reacts to Java Debug's completed-build event, `manual` enables only `M-x java-kit-hot-replace`, and `never` disables replacement. If the debuggee is running, java-kit queues the standard Java Debug `redefineClasses` request and pauses it through Dape's public request API. It resumes all threads after replacement only when the stop matches its own VM-wide pause; a real breakpoint or exception stop remains paused. Structural JVM changes still require a restart.
-
-The old package's generated Attach API agent and exploded-Tomcat class-copy fallback are not copied. They were private implementation-specific optimizations; java-kit provides the same public Hot Code Replace workflow through the supported Java Debug adapter boundary.
 
 ## Default bindings
 
@@ -250,7 +272,7 @@ emacs -Q --batch -L . -f batch-byte-compile \
 
 The suite uses temporary directories and mocked protocol/process boundaries; it does not require a local JDK, Maven repository, active Eglot session, or running application server.
 
-The optional Dape integration extends `dape-handle-event` and advises the public `dape-request` function for session ownership. A fresh local marker identifies each java-kit launch or attach request and is removed before sending it to the adapter. This integration does not inspect Dape connection classes, constructors, slots or process objects.
+The Dape integration uses the public `dape-handle-event` and `dape-request` interfaces to track sessions started by java-kit.
 
 With Dape available, also run the loopback protocol tests. They verify DAP launch arguments, session ownership, startup cancellation and restart behavior without a Java installation:
 

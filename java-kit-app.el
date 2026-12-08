@@ -71,6 +71,18 @@ This value does not override the application's own server configuration."
   :type '(repeat string)
   :group 'java-kit)
 
+(defcustom java-kit-spring-boot-build-task nil
+  "Build task and arguments used before starting Spring Boot.
+Nil uses Maven `package -DskipTests' or Gradle `bootJar -x test'."
+  :type '(choice (const :tag "Build-system default" nil) string)
+  :group 'java-kit)
+
+(defcustom java-kit-spring-boot-jar nil
+  "Spring Boot JAR to run, relative to the module root or an absolute path.
+Nil finds the newest runnable JAR in target or build/libs."
+  :type '(choice (const :tag "Find built JAR" nil) file)
+  :group 'java-kit)
+
 (defcustom java-kit-tomcat-home #'java-kit-detect-tomcat-home
   "Tomcat installation used by deployment and lifecycle commands.
 
@@ -134,6 +146,18 @@ receiving the project context and returning a string or nil."
   :type '(choice (const :tag "Use artifact name" nil)
                  (string :tag "Context name")
                  (function :tag "Resolver function"))
+  :group 'java-kit)
+
+(defcustom java-kit-tomcat-build-task nil
+  "Build task and arguments used before deploying to Tomcat.
+Nil uses Maven `package -DskipTests' or Gradle `war -x test'."
+  :type '(choice (const :tag "Build-system default" nil) string)
+  :group 'java-kit)
+
+(defcustom java-kit-tomcat-war nil
+  "WAR to deploy, relative to the module root or an absolute path.
+Nil finds the newest WAR in target or build/libs."
+  :type '(choice (const :tag "Find built WAR" nil) file)
   :group 'java-kit)
 
 (cl-defstruct (java-kit-app--service
@@ -443,14 +467,26 @@ Return non-nil when a live process is being stopped."
 
 (defun java-kit-app--build-arguments (context purpose)
   "Return build arguments for CONTEXT and PURPOSE."
-  (append
-   (java-kit--build-command context)
-   (pcase (cons (plist-get context :build-system) purpose)
-     (`(maven . spring-boot) '("package" "-DskipTests"))
-     (`(gradle . spring-boot) '("bootJar" "-x" "test"))
-     (`(maven . tomcat) '("package" "-DskipTests"))
-     (`(gradle . tomcat) '("war" "-x" "test"))
-     (_ (user-error "Unsupported build system for %s" purpose)))))
+  (let ((task (pcase purpose
+                ('spring-boot java-kit-spring-boot-build-task)
+                ('tomcat java-kit-tomcat-build-task))))
+    (append
+     (java-kit--build-command context)
+     (if task
+         (split-string-and-unquote task)
+       (pcase (cons (plist-get context :build-system) purpose)
+         (`(maven . ,(or 'spring-boot 'tomcat)) '("package" "-DskipTests"))
+         (`(gradle . spring-boot) '("bootJar" "-x" "test"))
+         (`(gradle . tomcat) '("war" "-x" "test"))
+         (_ (user-error "Unsupported build system for %s" purpose)))))))
+
+(defun java-kit--artifact-path (file context)
+  "Resolve explicit artifact FILE in CONTEXT, or return nil when unset."
+  (when file
+    (let ((path (expand-file-name file (plist-get context :module-root))))
+      (unless (and (file-regular-p path) (file-readable-p path))
+        (user-error "Artifact is not a readable file: %s" path))
+      path)))
 
 (defun java-kit-app--newest-artifact
     (directory regexp excluded-regexp &optional predicate)
@@ -486,16 +522,17 @@ Without `unzip' nothing can be judged, so every JAR qualifies."
 
 (defun java-kit-app--spring-boot-jar (context)
   "Return the built Spring Boot JAR for CONTEXT."
-  (let* ((root (plist-get context :module-root))
-         (build-system (plist-get context :build-system))
-         (directory (pcase build-system
-                      ('maven (expand-file-name "target" root))
-                      ('gradle (expand-file-name "build/libs" root))))
-         (jar (java-kit-app--newest-artifact
-               directory "\\.jar\\'" "\\(?:-plain\\|-original\\)\\.jar\\'"
-               #'java-kit-app--executable-jar-p)))
-    (or jar
-        (user-error "No runnable Spring Boot JAR found under %s" directory))))
+  (or (java-kit--artifact-path java-kit-spring-boot-jar context)
+      (let* ((root (plist-get context :module-root))
+             (build-system (plist-get context :build-system))
+             (directory (pcase build-system
+                          ('maven (expand-file-name "target" root))
+                          ('gradle (expand-file-name "build/libs" root))))
+             (jar (java-kit-app--newest-artifact
+                   directory "\\.jar\\'" "\\(?:-plain\\|-original\\)\\.jar\\'"
+                   #'java-kit-app--executable-jar-p)))
+        (or jar
+            (user-error "No runnable Spring Boot JAR found under %s" directory)))))
 
 (defun java-kit-app--spring-command (context jar debug)
   "Return the Spring Boot command for CONTEXT, JAR, and DEBUG mode."
@@ -783,14 +820,15 @@ project-aware customization resolver."
 
 (defun java-kit-app--war (context)
   "Return the built WAR artifact for CONTEXT."
-  (let* ((root (plist-get context :module-root))
-         (directory
-          (pcase (plist-get context :build-system)
-            ('maven (expand-file-name "target" root))
-            ('gradle (expand-file-name "build/libs" root))))
-         (war (java-kit-app--newest-artifact
-               directory "\\.war\\'" "\\(?:-sources\\|-javadoc\\)\\.war\\'")))
-    (or war (user-error "No WAR artifact found under %s" directory))))
+  (or (java-kit--artifact-path java-kit-tomcat-war context)
+      (let* ((root (plist-get context :module-root))
+             (directory
+              (pcase (plist-get context :build-system)
+                ('maven (expand-file-name "target" root))
+                ('gradle (expand-file-name "build/libs" root))))
+             (war (java-kit-app--newest-artifact
+                   directory "\\.war\\'" "\\(?:-sources\\|-javadoc\\)\\.war\\'")))
+        (or war (user-error "No WAR artifact found under %s" directory)))))
 
 (defun java-kit-app--deploy-war (context base)
   "Copy CONTEXT's built WAR into Tomcat BASE and return its destination."
