@@ -860,17 +860,29 @@ project detection.  This command never changes global `JAVA_HOME' or `PATH'."
   "Convert ARGUMENTS into a safely quoted shell command."
   (mapconcat #'shell-quote-argument arguments " "))
 
+(defvar-local java-kit--compilation-base-environment nil
+  "Caller's `compilation-environment' before java-kit adds command overrides.")
+;; `recompile' resets the mode and its buffer-local variables.
+(put 'java-kit--compilation-base-environment 'permanent-local t)
+
 (defun java-kit--start-compilation (arguments context operation environment)
   "Run ARGUMENTS for CONTEXT with OPERATION's ENVIRONMENT overrides."
-  (let ((program (car arguments))
-        (default-directory (java-kit--module-scope context))
-        (buffer-name (java-kit--output-buffer-name context operation))
-        ;; Emacs reuses these overrides on recompile, including after a JDK switch.
-        (compilation-environment (append environment compilation-environment)))
-    (unless (java-kit--command-available-p program)
-      (user-error "Program is not executable: %s" program))
-    (compilation-start (java-kit--shell-command arguments) 'compilation-mode
-                       (lambda (_mode) buffer-name))))
+  (unless (java-kit--command-available-p (car arguments))
+    (user-error "Program is not executable: %s" (car arguments)))
+  (let* ((default-directory (java-kit--module-scope context))
+         (buffer-name (java-kit--output-buffer-name context operation))
+         (base (if (local-variable-p 'java-kit--compilation-base-environment)
+                   java-kit--compilation-base-environment
+                 compilation-environment))
+         (effective (java-kit--environment-merge base environment))
+         (buffer (let ((compilation-environment effective))
+                   (compilation-start (java-kit--shell-command arguments)
+                                      'compilation-mode (lambda (_) buffer-name)))))
+    ;; When BUFFER is also the caller, the let above restores its old value.
+    (with-current-buffer buffer
+      (setq-local compilation-environment effective
+                  java-kit--compilation-base-environment base))
+    buffer))
 
 (defun java-kit--default-task (build-system)
   "Return the configured default task for BUILD-SYSTEM."
@@ -1047,7 +1059,7 @@ Interactively, prompt for TASK using a build-system-specific default."
   (let ((environment (java-kit--project-environment context)))
     (java-kit--start-compilation
      (cons (java-kit--project-java-program context environment) arguments)
-     context operation (java-kit--environment-merge environment additions))))
+     context operation (append environment additions))))
 
 (defun java-kit--junit-console-launch (classpaths class method)
   "Return the Console JAR and arguments for CLASSPATHS, CLASS and METHOD."

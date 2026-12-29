@@ -152,7 +152,7 @@ The Java Debug adapter runs inside JDTLS. Main and JUnit debug sessions launch t
 
 Module wrappers take precedence over project-root wrappers, which take precedence over global tools. Commands run from the nearest build-module root while JDTLS workspace identity remains tied to the project root.
 
-Modules with the same name have separate output buffers. In build, main, and JUnit buffers, `M-x recompile` reuses the original JDK and environment overrides. Run the java-kit command again to pick up changed settings.
+Modules with the same name have separate output buffers. In build, main, and JUnit buffers, `M-x recompile` reuses the JDK and environment from the last run in that buffer. Run the java-kit command again to pick up changed settings. Starting a build from a main or JUnit buffer keeps your `compilation-environment` without carrying over run-specific overrides.
 
 Use these options when a project's build needs additional arguments, a different packaging task, or an explicit output file:
 
@@ -236,7 +236,7 @@ Tomcat's runtime JDK is independent from the application's compilation JDK. This
 
 Arch Linux's `tomcat9` package is detected under `/usr/share/tomcat9`; its top-level configuration files are copied from the package's `/etc/tomcat9` target into the project base. The Emacs user must be able to read those files. Arch normally grants this through the `tomcat9` group (`sudo usermod -aG tomcat9 "$USER"`, followed by a new login). Per-Host context descriptors and the package-owned `/var/lib/tomcat9/webapps` are not copied or modified by default.
 
-`java-kit-tomcat-deploy` and `java-kit-tomcat-restart` build the module and look for a readable `.war` file before stopping Tomcat. If the build fails or the WAR is missing, the current server keeps running. Once the WAR is ready, java-kit stops any managed Tomcat sharing the base or port, clears the previous deployment in a managed base, copies the WAR, and starts Tomcat. Set `java-kit-tomcat-base` to nil to use `CATALINA_BASE` or the installation home directly.
+`java-kit-tomcat-deploy` and `java-kit-tomcat-restart` check the Tomcat JDK before building. If the build fails or the selected WAR is missing or unreadable, the current server keeps running. Automatic discovery ignores directories and accepts any capitalization of `.war`. Once the WAR is ready, java-kit stops any managed Tomcat sharing the base or port, clears the previous deployment in a managed base, copies the WAR, and starts Tomcat. Set `java-kit-tomcat-base` to nil to use `CATALINA_BASE` or the installation home directly.
 
 Use a prefix argument with Spring Boot run or Tomcat deploy/restart to enable JDWP. `java-kit-app-auto-debug-attach` attaches Dape after the readiness message by default; set it to nil to opt out. `java-kit-dape-attach` can also attach manually to any listening JDWP port through the JDTLS Java Debug adapter.
 

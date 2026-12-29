@@ -789,16 +789,18 @@ project-aware customization resolver."
 
 (defun java-kit-app--war (context)
   "Return the built WAR artifact for CONTEXT."
-  (let* ((root (plist-get context :module-root))
+  (let* ((case-fold-search t)
+         (root (plist-get context :module-root))
          (directory (pcase (plist-get context :build-system)
                       ('maven (expand-file-name "target" root))
                       ('gradle (expand-file-name "build/libs" root))))
          (war (or java-kit-tomcat-war
                   (java-kit-app--newest-artifact
-                   directory "\\.war\\'" "\\(?:-sources\\|-javadoc\\)\\.war\\'"))))
+                   directory "\\.[wW][aA][rR]\\'" "\\(?:-sources\\|-javadoc\\)\\.war\\'"
+                   #'file-regular-p))))
     (unless war
       (user-error "No WAR artifact found under %s" directory))
-    (unless (string-suffix-p ".war" war)
+    (unless (string-suffix-p ".war" war t)
       (user-error "Expected a .war file: %s" war))
     (java-kit--artifact-path war context)))
 
@@ -855,15 +857,15 @@ With prefix argument DEBUG, start Tomcat in JPDA mode."
   (let* ((context (java-kit-project-context))
          (home (java-kit-app--tomcat-home context))
          (base (java-kit-app--tomcat-base context home))
-         (environment (java-kit-project-process-environment context)))
+         (environment (java-kit-project-process-environment context))
+         (runtime (java-kit-app--tomcat-process-environment
+                   context home base debug environment)))
     (java-kit-app--start-process
      context 'tomcat-build (java-kit-app--build-arguments context 'tomcat)
      'building :environment environment
      :on-success
      (lambda ()
-       (let ((war (java-kit-app--war context))
-             (runtime (java-kit-app--tomcat-process-environment
-                       context home base debug environment)))
+       (let ((war (java-kit-app--war context)))
          (java-kit-app--stop-tomcat-owners
           context base
           (lambda ()

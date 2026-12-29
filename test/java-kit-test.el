@@ -447,44 +447,6 @@
                          (plist-get action :command)))
           (should (equal "test" (plist-get scope :scope))))))))
 
-(ert-deftest java-kit-test-run-main-dispatches-isolated-command ()
-  (java-kit-test--with-temp-directory root
-    (let* ((file (java-kit-test--write-file
-                  (expand-file-name "Example.java" root)
-                  "class Example {}\n"))
-           (context (list :name "sample"
-                          :root (file-name-as-directory root)
-                          :module-root (file-name-as-directory root)))
-           (java-kit-main-jvm-arguments '("-Xmx1g"))
-           (java-kit-main-arguments '("one" "two words"))
-           (java-kit-main-environment '("APP_ENV=dev"))
-           (jdk (java-kit-test--fake-jdk (expand-file-name "jdk8" root) "1.8.0_301"))
-           (calls 0)
-           (java-kit-project-java-home (lambda (_) (cl-incf calls) jdk))
-           command environment)
-      (with-temp-buffer
-        (setq buffer-file-name file)
-        (cl-letf (((symbol-function 'java-kit--eglot-server)
-                   (lambda () 'server))
-                  ((symbol-function 'java-kit-project-context)
-                   (lambda (&optional _directory) context))
-                  ((symbol-function 'java-kit--current-target)
-                   (lambda (_server _file) (list :class "example.Main")))
-                  ((symbol-function 'java-kit--jdtls-classpaths)
-                   (lambda (_server _file _scope _context)
-                     '("/tmp/classes")))
-                  ((symbol-function 'compilation-start)
-                   (lambda (cmd &rest _)
-                     (setq command cmd environment compilation-environment))))
-          (java-kit-run-main)))
-      (should (= 1 calls))
-      (should (equal command
-                     (java-kit--shell-command
-                      (list (expand-file-name "bin/java" jdk)
-                            "-Xmx1g" "-cp" "/tmp/classes" "example.Main" "one" "two words"))))
-      (should (equal jdk (java-kit--environment-value "JAVA_HOME" environment)))
-      (should (member "APP_ENV=dev" environment)))))
-
 (ert-deftest java-kit-test-run-test-selects-method ()
   (java-kit-test--with-temp-directory root
     (let* ((file (java-kit-test--write-file
@@ -785,6 +747,10 @@
             (java-kit-test--write-file (expand-file-name "pom.xml"))
             (java-kit-test--write-file (expand-file-name "mvnw") "exit 0\n")
             (java-kit-test--write-file (expand-file-name "target/app.jar"))
+            (let ((java-kit-tomcat-java-home (expand-file-name "missing-jdk")))
+              (should-error (java-kit-tomcat-deploy) :type 'user-error)
+              (should-not (java-kit-app--live-service (java-kit-project-context) 'tomcat-build))
+              (should (process-live-p old)))
             (dolist (java-kit-tomcat-war '(nil "missing.war" "target/app.jar"))
               (setq failure nil)
               (java-kit-tomcat-deploy)
@@ -792,7 +758,15 @@
               (should (string-match-p "war" (downcase failure)))
               (should (process-live-p old))
               (should-not (process-get old 'java-kit-app-stopping)))
-            (java-kit-test--write-file (expand-file-name "target/app.war"))
+            (let ((war (java-kit-test--write-file
+                        (expand-file-name "target/app.war") "" #o000)))
+              (unless (file-readable-p war)
+                (setq failure nil)
+                (java-kit-tomcat-deploy)
+                (should (java-kit-test--wait-for (lambda () failure)))
+                (should (string-match-p "not a readable file" failure))
+                (should (process-live-p old)))
+              (set-file-modes war #o644))
             (java-kit-tomcat-deploy)
             (should (java-kit-test--wait-for (lambda () (file-exists-p deployed))))
             (should-not (process-live-p old)))
@@ -808,7 +782,7 @@
            (old (java-kit-test--write-file
                  (expand-file-name "old.war" target) "old"))
            (new (java-kit-test--write-file
-                 (expand-file-name "new.war" target) "new"))
+                 (expand-file-name "new.WAR" target) "new"))
            (context (list :module-root module :build-system 'maven))
            (java-kit-tomcat-context-name "ROOT"))
       (make-directory (expand-file-name "webapps" home) t)
@@ -816,6 +790,11 @@
        (expand-file-name "webapps/keep.txt" home) "keep")
       (set-file-times old (seconds-to-time 1))
       (set-file-times new (seconds-to-time 2))
+      (should (equal new (java-kit-app--war context)))
+      (make-directory (expand-file-name "exploded.war" target))
+      (java-kit-test--write-file (expand-file-name "app-sources.WAR" target))
+      (let ((java-kit-tomcat-war "target/new.WAR"))
+        (should (equal new (java-kit-app--war context))))
       (let ((destination (java-kit-app--deploy-war context home (java-kit-app--war context))))
         (should (equal (expand-file-name "webapps/ROOT.war" home)
                        destination))
@@ -967,6 +946,13 @@ KEYS may hold a module `:dir' name and `java-kit-app--start-process' keys."
       (accept-process-output nil 0.05))
     (funcall predicate)))
 
+(defun java-kit-test--wait-for-compilation (buffer)
+  "Wait for the compilation in BUFFER to finish and return BUFFER."
+  (when-let* ((process (get-buffer-process buffer)))
+    (should (java-kit-test--wait-for (lambda () (not (process-live-p process)))))
+    (should (zerop (process-exit-status process))))
+  buffer)
+
 (ert-deftest java-kit-test-build-recompile-keeps-module-jdk-and-output ()
   (java-kit-test--with-temp-directory root
     (let ((process-environment (cons "JAVA_HOME=/other" process-environment))
@@ -980,19 +966,72 @@ KEYS may hold a module `:dir' name and `java-kit-app--start-process' keys."
               (java-kit-test--write-file
                (expand-file-name "mvnw")
                "echo \"$JAVA_HOME\" >> runs\ncommand -v java >> runs\n")
-              (let ((buffer (java-kit-build "test")))
+              (let ((buffer (java-kit-test--wait-for-compilation (java-kit-build "test"))))
                 (should-not (memq buffer buffers))
                 (push buffer buffers)
-                (dotimes (attempt 2)
-                  (when (= attempt 1) (with-current-buffer buffer (recompile)))
-                  (should (java-kit-test--wait-for
-                           (lambda () (not (get-buffer-process buffer)))))))
+                (with-current-buffer buffer
+                  (let ((java-kit-project-java-home "/changed"))
+                    (java-kit-test--wait-for-compilation (recompile)))))
               (let ((expected (list jdk (expand-file-name "bin/java" jdk))))
                 (with-temp-buffer
                   (insert-file-contents "runs")
                   (should (equal (append expected expected)
                                  (split-string (buffer-string) "\n" t)))))))
         (mapc #'kill-buffer buffers)))))
+
+(ert-deftest java-kit-test-run-main-and-build-isolate-command-overrides ()
+  (java-kit-test--with-temp-directory root
+    (let* ((default-directory (file-name-as-directory root))
+           (jdk8 (java-kit-test--fake-jdk (expand-file-name "jdk8") "1.8"))
+           (jdk11 (java-kit-test--fake-jdk (expand-file-name "jdk11") "11"))
+           (calls 0)
+           (java-kit-project-java-home (lambda (_) (cl-incf calls) jdk8))
+           (java-kit-main-jvm-arguments '("-Xmx1g"))
+           (java-kit-main-arguments '("one" "two words"))
+           (java-kit-main-environment '("APP_ENV=dev"))
+           (log "echo \"${JAVA_HOME##*/} $KEEP $APP_ENV\" >> runs\n")
+           main build)
+      (java-kit-test--write-file (expand-file-name "pom.xml"))
+      (java-kit-test--write-file (expand-file-name "mvnw") log)
+      (java-kit-test--write-file
+       (expand-file-name "bin/java" jdk8)
+       (concat "#!/bin/sh\n" log "printf '%s\\n' \"$@\" > args\n") #o755)
+      (unwind-protect
+          (progn
+            (with-temp-buffer
+              (setq buffer-file-name
+                    (java-kit-test--write-file (expand-file-name "Example.java")))
+              (setq-local compilation-environment
+                          '("JAVA_HOME=/base" "KEEP=yes" "APP_ENV=base"))
+              (cl-letf (((symbol-function 'eglot-current-server) (lambda () 'server))
+                        ((symbol-function 'java-kit--current-target)
+                         (lambda (&rest _) '(:class "example.Main")))
+                        ((symbol-function 'java-kit--jdtls-classpaths)
+                         (lambda (&rest _) '("/tmp/classes"))))
+                (setq main (java-kit-run-main))))
+            (with-current-buffer (java-kit-test--wait-for-compilation main)
+              (should (= calls 1))
+              (java-kit-test--wait-for-compilation (recompile))
+              (setq build (java-kit-test)))
+            (with-temp-buffer
+              (insert-file-contents "args")
+              (should (equal (split-string (buffer-string) "\n" t)
+                             '("-Xmx1g" "-cp" "/tmp/classes" "example.Main" "one" "two words"))))
+            (with-current-buffer (java-kit-test--wait-for-compilation build)
+              (setq java-kit-project-java-home jdk11)
+              (java-kit-test--wait-for-compilation (java-kit-build "test"))
+              (java-kit-test--wait-for-compilation (recompile))
+              (cl-letf (((symbol-function 'java-kit-resolve-project-java-home) #'ignore))
+                (java-kit-test--wait-for-compilation (java-kit-test)))
+              (java-kit-test--wait-for-compilation (recompile)))
+            (with-temp-buffer
+              (insert-file-contents "runs")
+              (should (equal (split-string (buffer-string) "\n" t)
+                             '("jdk8 yes dev" "jdk8 yes dev" "jdk8 yes base"
+                               "jdk11 yes base" "jdk11 yes base"
+                               "base yes base" "base yes base")))))
+        (when (buffer-live-p main) (kill-buffer main))
+        (when (buffer-live-p build) (kill-buffer build))))))
 
 (defun java-kit-test--kill-output (context kind)
   "Dispose of CONTEXT's KIND process and buffer without firing callbacks."
@@ -2361,8 +2400,7 @@ A nil MAIN-CLASS gives a manifest without launcher; `none' omits the manifest."
                   (setq build (if (equal task "test")
                                   (java-kit-test)
                                 (java-kit-build task)))
-                  (should (java-kit-test--wait-for
-                           (lambda () (not (get-buffer-process build)))))
+                  (java-kit-test--wait-for-compilation build)
                   (should (equal (append options (list task))
                                  (with-temp-buffer
                                    (insert-file-contents (expand-file-name "args.txt" root))
