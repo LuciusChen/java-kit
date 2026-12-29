@@ -65,6 +65,7 @@
   (should (equal "8" (java-kit--extract-java-major "1.8")))
   (should (equal "8" (java-kit--extract-java-major "VERSION_1_8")))
   (should (equal "17" (java-kit--extract-java-major "17.0.12-tem")))
+  (should (equal "27" (java-kit--extract-java-major "27.0.1.1")))
   (should (equal "21" (java-kit--extract-java-major "temurin-21.0.4")))
   (should-not (java-kit--extract-java-major "temurin")))
 
@@ -77,15 +78,16 @@
      (expand-file-name "bin/javac" root) "" #o755)
     (should (java-kit--valid-java-home-p root))))
 
-(ert-deftest java-kit-test-macos-jdk-selection-matches-exact-major ()
+(ert-deftest java-kit-test-jdk-selection-matches-exact-major ()
   (java-kit-test--with-temp-directory root
-    (let ((jdk-22 (java-kit-test--fake-jdk
-                   (expand-file-name "jdk-22" root) "22.0.1"))
-          (jdk-8 (java-kit-test--fake-jdk
-                  (expand-file-name "jdk-8" root) "1.8.0_301")))
+    (let ((jdk-22 (java-kit-test--fake-jdk (expand-file-name "jdk-22" root) "22.0.1"))
+          (jdk-8 (java-kit-test--fake-jdk (expand-file-name "jdk-8" root) "1.8.0_301"))
+          (system-type 'darwin))
       (cl-letf (((symbol-function 'java-kit--macos-java-homes)
-                 (lambda () (list jdk-22 jdk-8))))
-        (should (equal jdk-8 (java-kit--macos-java-home "8")))))))
+                 (lambda () (list jdk-22 jdk-8)))
+                ((symbol-function 'java-kit--managed-java-homes)
+                 (lambda () (ert-fail "Unnecessary version manager scan"))))
+        (should (equal jdk-8 (java-kit--find-java-home "8")))))))
 
 (ert-deftest java-kit-test-maven-property-resolution ()
   (java-kit-test--with-temp-directory directory
@@ -114,19 +116,21 @@
       (should (equal "8" (java-kit--maven-java-version pom))))))
 
 (ert-deftest java-kit-test-java-version-file-precedes-build-file ()
-  (java-kit-test--with-temp-directory directory
-    (let* ((pom (java-kit-test--write-file
-                 (expand-file-name "pom.xml" directory)
+  (java-kit-test--with-temp-directory root
+    (let* ((module (expand-file-name "app" root))
+           (pom (java-kit-test--write-file
+                 (expand-file-name "pom.xml" module)
                  "<project><properties><java.version>17</java.version></properties></project>"))
-           (context (list :root (file-name-as-directory directory)
-                          :module-root (file-name-as-directory directory)
-                          :build-system 'maven
-                          :build-file pom)))
-      (java-kit-test--write-file
-       (expand-file-name ".java-version" directory) "21\n")
-      (let ((java-kit-project-java-version nil))
-        (should (equal "21"
-                       (java-kit--declared-java-version context)))))))
+           (context (list :root root :module-root module :build-system 'maven :build-file pom))
+           (java-kit-project-java-version nil))
+      (java-kit-test--write-file (expand-file-name ".sdkmanrc" module) "java=21-tem")
+      (should (equal "21" (java-kit--declared-java-version context)))
+      (java-kit-test--write-file (expand-file-name ".tool-versions" root) "java temurin-11")
+      (should (equal "11" (java-kit--declared-java-version context)))
+      (java-kit-test--write-file (expand-file-name ".java-version" root) "1.8\n")
+      (should (equal "8" (java-kit--declared-java-version context)))
+      (java-kit-test--write-file (expand-file-name ".java-version" module) "\n  1.7\n")
+      (should (equal "7" (java-kit--declared-java-version context))))))
 
 (ert-deftest java-kit-test-gradle-version-syntaxes ()
   (java-kit-test--with-temp-directory directory
@@ -182,8 +186,9 @@
             (list (concat "JAVA_HOME=" old-home)
                   (concat "PATH=" old-bin path-separator "/usr/bin")
                   "KEEP_ME=yes"))
-           (environment
-            (java-kit--environment-with-java-home new-home))
+           (java-kit-project-java-home new-home)
+           (environment (java-kit-project-process-environment
+                         (list :module-root root)))
            (path (java-kit--environment-value "PATH" environment)))
       (should (equal new-home
                      (java-kit--environment-value "JAVA_HOME" environment)))
@@ -293,6 +298,24 @@
       (make-directory second t)
       (should-not (equal (java-kit--jdtls-workspace first)
                          (java-kit--jdtls-workspace second))))))
+
+(ert-deftest java-kit-test-jdtls-import-mode-preserves-legacy-jdk ()
+  (java-kit-test--with-temp-directory root
+    (let* ((java-kit-project-java-home (java-kit-test--fake-jdk root "1.8.0_301"))
+           (context (list :module-root root))
+           (extra '(:settings (:java (:import (:mode "ondemand")))))
+           (java-kit-jdtls-extra-initialization-options (copy-tree extra))
+           (options (java-kit-jdtls-initialization-options context))
+           (java (plist-get (plist-get options :settings) :java)))
+      (should (equal "ondemand" (plist-get (plist-get java :import) :mode)))
+      (should (equal root (plist-get java :home)))
+      (should (equal extra java-kit-jdtls-extra-initialization-options))
+      (setq java-kit-project-java-home (expand-file-name "missing" root)
+            java-kit-jdtls-extra-initialization-options
+            '(:settings (:java (:home "/explicit"))))
+      (should (equal '(:java (:home "/explicit"))
+                     (plist-get (java-kit-jdtls-initialization-options context) :settings)))
+      (should-error (java-kit-resolve-project-java-home context) :type 'user-error))))
 
 (ert-deftest java-kit-test-jdtls-contact-keeps-jdks-separate ()
   (java-kit-test--with-temp-directory root
@@ -435,7 +458,10 @@
            (java-kit-main-jvm-arguments '("-Xmx1g"))
            (java-kit-main-arguments '("one" "two words"))
            (java-kit-main-environment '("APP_ENV=dev"))
-           captured)
+           (jdk (java-kit-test--fake-jdk (expand-file-name "jdk8" root) "1.8.0_301"))
+           (calls 0)
+           (java-kit-project-java-home (lambda (_) (cl-incf calls) jdk))
+           command environment)
       (with-temp-buffer
         (setq buffer-file-name file)
         (cl-letf (((symbol-function 'java-kit--eglot-server)
@@ -447,21 +473,17 @@
                   ((symbol-function 'java-kit--jdtls-classpaths)
                    (lambda (_server _file _scope _context)
                      '("/tmp/classes")))
-                  ((symbol-function 'java-kit--project-java-program)
-                   (lambda (_context) "/fake/jdk/bin/java"))
-                  ((symbol-function 'java-kit--start-java-compilation)
-                   (lambda (arguments actual-context operation environment)
-                     (setq captured
-                           (list arguments actual-context operation
-                                 environment)))))
+                  ((symbol-function 'compilation-start)
+                   (lambda (cmd &rest _)
+                     (setq command cmd environment compilation-environment))))
           (java-kit-run-main)))
-      (should
-       (equal '("/fake/jdk/bin/java" "-Xmx1g" "-cp" "/tmp/classes"
-                "example.Main" "one" "two words")
-              (car captured)))
-      (should (eq context (cadr captured)))
-      (should (equal "main" (caddr captured)))
-      (should (equal '("APP_ENV=dev") (cadddr captured))))))
+      (should (= 1 calls))
+      (should (equal command
+                     (java-kit--shell-command
+                      (list (expand-file-name "bin/java" jdk)
+                            "-Xmx1g" "-cp" "/tmp/classes" "example.Main" "one" "two words"))))
+      (should (equal jdk (java-kit--environment-value "JAVA_HOME" environment)))
+      (should (member "APP_ENV=dev" environment)))))
 
 (ert-deftest java-kit-test-run-test-selects-method ()
   (java-kit-test--with-temp-directory root
@@ -475,6 +497,8 @@
            (java-kit-junit-console-jar jar)
            (java-kit-test-jvm-arguments '("-ea"))
            (java-kit-test-environment '("TEST_ENV=focused"))
+           (jdk (java-kit-test--fake-jdk (expand-file-name "jdk11" root) "11"))
+           (java-kit-project-java-home jdk)
            captured)
       (with-temp-buffer
         (setq buffer-file-name file)
@@ -498,20 +522,19 @@
                    (lambda (_server _file scope _context)
                      (should (equal "test" scope))
                      '("/tmp/test-classes")))
-                  ((symbol-function 'java-kit--project-java-program)
-                   (lambda (_context) "/fake/jdk/bin/java"))
-                  ((symbol-function 'java-kit--start-java-compilation)
+                  ((symbol-function 'java-kit--start-compilation)
                    (lambda (arguments _context operation environment)
                      (setq captured
                            (list arguments operation environment)))))
           (java-kit-run-test)))
       (should
-       (equal (list "/fake/jdk/bin/java" "-ea" "-jar" jar "execute"
+       (equal (list (expand-file-name "bin/java" jdk) "-ea" "-jar" jar "execute"
                     "--class-path" "/tmp/test-classes"
                     "--select-method" "example.ExampleTest#works")
               (car captured)))
       (should (equal "test" (cadr captured)))
-      (should (equal '("TEST_ENV=focused") (caddr captured))))))
+      (should (member "TEST_ENV=focused" (caddr captured)))
+      (should (equal jdk (java-kit--environment-value "JAVA_HOME" (caddr captured)))))))
 
 (ert-deftest java-kit-test-project-refresh-notifies-build-file-first ()
   (java-kit-test--with-temp-directory root
@@ -549,19 +572,15 @@
   (should java-kit-app-auto-debug-attach))
 
 (ert-deftest java-kit-test-spring-command-keeps-debug-and-project-jdk-explicit ()
-  (let ((context (list :name "sample"))
-        (java-kit-spring-boot-debug-port 5105)
+  (let ((java-kit-spring-boot-debug-port 5105)
         (java-kit-spring-boot-jvm-arguments '("-Xmx2g"))
         (java-kit-spring-boot-arguments '("--spring.profiles.active=dev")))
-    (cl-letf (((symbol-function 'java-kit--project-java-program)
-               (lambda (_context) "/project/jdk/bin/java")))
-      (should
-       (equal
-        '("/project/jdk/bin/java" "-Xmx2g"
-          "-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=5105"
-          "-jar" "/tmp/app.jar" "--spring.profiles.active=dev")
-        (java-kit-app--spring-command
-        context "/tmp/app.jar" t))))))
+    (should
+     (equal
+      '("/project/jdk/bin/java" "-Xmx2g"
+        "-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=5105"
+        "-jar" "/tmp/app.jar" "--spring.profiles.active=dev")
+      (java-kit-app--spring-command "/project/jdk/bin/java" "/tmp/app.jar" t)))))
 
 (ert-deftest java-kit-test-tomcat-auto-detection-uses-path-on-linux ()
   (java-kit-test--with-temp-directory root
@@ -706,39 +725,30 @@
                       :type 'user-error)))))
 
 (ert-deftest java-kit-test-tomcat-environment-is-process-local ()
-  (let ((context (list :name "sample"))
-        (java-kit-tomcat-debug-port 8100))
-    (cl-letf (((symbol-function 'java-kit-project-process-environment)
-               (lambda (&optional _context)
-                 '("PATH=/project/jdk/bin:/usr/bin" "KEEP=yes"))))
-      (let ((environment
-             (java-kit-app--tomcat-process-environment
-              context "/usr/share/tomcat10" "/var/lib/tomcat10" t)))
-        (should (member "CATALINA_HOME=/usr/share/tomcat10" environment))
-        (should (member "CATALINA_BASE=/var/lib/tomcat10" environment))
-        (should (member "JPDA_ADDRESS=8100" environment))
-        (should (member "KEEP=yes" environment))
-        (should-not (getenv "CATALINA_HOME"))
-        (should-not (getenv "CATALINA_BASE"))))))
+  (let* ((java-kit-tomcat-debug-port 8100)
+         (process-environment '("PATH=/project/jdk/bin:/usr/bin" "KEEP=yes"))
+         (environment (java-kit-app--tomcat-process-environment
+                       nil "/usr/share/tomcat10" "/var/lib/tomcat10"
+                       t process-environment)))
+    (should (member "CATALINA_HOME=/usr/share/tomcat10" environment))
+    (should (member "CATALINA_BASE=/var/lib/tomcat10" environment))
+    (should (member "JPDA_ADDRESS=8100" environment))
+    (should (member "KEEP=yes" environment))
+    (should-not (getenv "CATALINA_HOME"))
+    (should-not (getenv "CATALINA_BASE"))))
 
 (ert-deftest java-kit-test-tomcat-runtime-jdk-is-independent ()
   (java-kit-test--with-temp-directory runtime-jdk
     (java-kit-test--fake-jdk runtime-jdk "21")
-    (let ((context (list :name "legacy"))
-          (java-kit-tomcat-java-home runtime-jdk))
-      (cl-letf (((symbol-function 'java-kit-project-process-environment)
-                 (lambda (&optional _context)
-                   '("JAVA_HOME=/project/jdk8"
-                     "PATH=/project/jdk8/bin:/usr/bin"
-                     "KEEP=yes"))))
-        (let ((environment
-               (java-kit-app--tomcat-process-environment
-                context "/tomcat" "/instance" nil)))
-          (should (member (concat "JAVA_HOME=" runtime-jdk) environment))
-          (should
-           (equal (concat (expand-file-name "bin" runtime-jdk) ":/usr/bin")
-                  (java-kit--environment-value "PATH" environment)))
-          (should (member "KEEP=yes" environment)))))))
+    (let* ((java-kit-tomcat-java-home runtime-jdk)
+           (build '("JAVA_HOME=/project/jdk8" "PATH=/project/jdk8/bin:/usr/bin" "KEEP=yes"))
+           (environment (java-kit-app--tomcat-process-environment
+                         nil "/tomcat" "/instance" nil build)))
+      (should (member (concat "JAVA_HOME=" runtime-jdk) environment))
+      (should (equal (concat (expand-file-name "bin" runtime-jdk) ":/usr/bin")
+                     (java-kit--environment-value "PATH" environment)))
+      (should (member "KEEP=yes" environment))
+      (should (member "JAVA_HOME=/project/jdk8" build)))))
 
 (ert-deftest java-kit-test-tomcat-conflict-detects-shared-port ()
   (let* ((context (list :name "first" :module-root "/first/"))
@@ -756,41 +766,39 @@
       (should-not
        (java-kit-app--tomcat-conflict "/instances/second" 9090)))))
 
-(ert-deftest java-kit-test-tomcat-switch-stops-managed-port-owner ()
-  (let* ((owner-context (list :name "first" :module-root "/first/"))
-         (current-context (list :name "second" :module-root "/second/"))
-         (service (java-kit-app--service-create
-                   :kind 'tomcat :context owner-context
-                   :process 'tomcat-process
-                   :status 'running :port 8080 :base "/instances/first"))
-         callback
-         stopped)
-    (cl-letf (((symbol-function 'java-kit-project-context)
-               (lambda (&optional _directory) current-context))
-              ((symbol-function 'java-kit-app--tomcat-home)
-               (lambda (_context) "/tomcat"))
-              ((symbol-function 'java-kit-app--tomcat-base)
-               (lambda (_context _home) "/instances/second"))
-              ((symbol-function 'java-kit-app--build-arguments)
-               (lambda (_context _purpose) '("mvn" "package")))
-              ((symbol-function 'java-kit-app--start-process)
-               (lambda (&rest arguments)
-                 (setq callback
-                       (plist-get (nthcdr 4 arguments) :on-success))))
-              ((symbol-function 'java-kit-app--tomcat-conflict)
-               (lambda (_base _port) (prog1 service (setq service nil))))
-              ((symbol-function 'java-kit-app--stop)
-               (lambda (stopped-context kind &optional quiet on-stopped)
-                 (push (list stopped-context kind quiet) stopped)
-                 (funcall on-stopped)))
-              ((symbol-function 'java-kit-app--deploy-war)
-               (lambda (_context _base) "/instances/second/webapps/app.war"))
-              ((symbol-function 'java-kit-app--start-tomcat) #'ignore))
-      (java-kit-tomcat-deploy)
-      (should callback)
-      (funcall callback))
-    (should (equal (list (list owner-context 'tomcat t))
-                   (nreverse stopped)))))
+(ert-deftest java-kit-test-tomcat-switch-waits-for-a-readable-war ()
+  (java-kit-test--with-temp-directory root
+    (let* ((default-directory (file-name-as-directory root))
+           (java-kit-tomcat-home (java-kit-test--fake-tomcat root))
+           (java-kit-tomcat-base root)
+           (java-kit-project-java-home (java-kit-test--fake-jdk root "1.8"))
+           (java-kit-app--services (make-hash-table :test #'equal))
+           (global-mode-string nil)
+           (owner (java-kit-test--start-shell-service
+                   root "exec sleep 30" 'tomcat :port java-kit-tomcat-port))
+           (old (java-kit-app--service-process (java-kit-app--live-service owner 'tomcat)))
+           (deployed (expand-file-name "webapps/app.war" root))
+           failure)
+      (unwind-protect
+          (cl-letf (((symbol-function 'java-kit-app--notify)
+                     (lambda (_title body) (setq failure body))))
+            (java-kit-test--write-file (expand-file-name "pom.xml"))
+            (java-kit-test--write-file (expand-file-name "mvnw") "exit 0\n")
+            (java-kit-test--write-file (expand-file-name "target/app.jar"))
+            (dolist (java-kit-tomcat-war '(nil "missing.war" "target/app.jar"))
+              (setq failure nil)
+              (java-kit-tomcat-deploy)
+              (should (java-kit-test--wait-for (lambda () failure)))
+              (should (string-match-p "war" (downcase failure)))
+              (should (process-live-p old))
+              (should-not (process-get old 'java-kit-app-stopping)))
+            (java-kit-test--write-file (expand-file-name "target/app.war"))
+            (java-kit-tomcat-deploy)
+            (should (java-kit-test--wait-for (lambda () (file-exists-p deployed))))
+            (should-not (process-live-p old)))
+        (java-kit-test--kill-output owner 'tomcat)
+        (dolist (kind '(tomcat-build tomcat))
+          (java-kit-test--kill-output (java-kit-project-context) kind))))))
 
 (ert-deftest java-kit-test-tomcat-deploy-selects-newest-war ()
   (java-kit-test--with-temp-directory root
@@ -808,7 +816,7 @@
        (expand-file-name "webapps/keep.txt" home) "keep")
       (set-file-times old (seconds-to-time 1))
       (set-file-times new (seconds-to-time 2))
-      (let ((destination (java-kit-app--deploy-war context home)))
+      (let ((destination (java-kit-app--deploy-war context home (java-kit-app--war context))))
         (should (equal (expand-file-name "webapps/ROOT.war" home)
                        destination))
         (should (equal "new"
@@ -833,7 +841,7 @@
       (java-kit-test--write-file
        (expand-file-name "work/Catalina/localhost/old" base) "old")
       (should (equal (expand-file-name "webapps/sample.war" base)
-                     (java-kit-app--deploy-war context base)))
+                     (java-kit-app--deploy-war context base (java-kit-app--war context))))
       (should-not (file-exists-p (expand-file-name "webapps/old" base)))
       (should-not
        (directory-files (expand-file-name "work" base) nil
@@ -870,13 +878,14 @@
            (default-directory source)
            (java-kit-app--services (make-hash-table :test #'equal))
            (global-mode-string nil)
-           process-directory)
+           process-directory buffers)
       (make-directory source t)
       (unwind-protect
           (cl-letf (((symbol-function 'java-kit--command-available-p)
                      (lambda (_program) t))
                     ((symbol-function 'make-process)
-                     (lambda (&rest _parameters)
+                     (lambda (&rest parameters)
+                       (push (plist-get parameters :buffer) buffers)
                        (setq process-directory default-directory)
                        'fake-process))
                     ((symbol-function 'java-kit-app--refresh-mode-line)
@@ -884,9 +893,12 @@
                     ((symbol-function 'display-buffer) #'ignore))
             (java-kit-app--start-process
              context 'tomcat-build '("mvn" "package") 'building)
-            (should (equal module process-directory)))
-        (when-let* ((buffer (get-buffer "*java-kit tomcat-build:sample*")))
-          (kill-buffer buffer))))))
+            (should (equal module process-directory))
+            (java-kit-app--start-process
+             (list :name "sample" :module-root root)
+             'tomcat-build '("mvn" "package") 'building)
+            (should-not (eq (car buffers) (cadr buffers))))
+        (mapc #'kill-buffer (delete-dups buffers))))))
 
 (ert-deftest java-kit-test-app-stop-only-signals-current-module-process ()
   (java-kit-test--with-temp-directory root
@@ -945,10 +957,7 @@ KEYS may hold a module `:dir' name and `java-kit-app--start-process' keys."
            'running
            (cl-loop for (key value) on keys by #'cddr
                     unless (eq key :dir) append (list key value)))
-    (let ((deadline (+ (float-time) 5)))
-      (while (and (not (file-exists-p up)) (< (float-time) deadline))
-        (accept-process-output nil 0.05)))
-    (should (file-exists-p up))
+    (should (java-kit-test--wait-for (lambda () (file-exists-p up))))
     context))
 
 (defun java-kit-test--wait-for (predicate)
@@ -957,6 +966,41 @@ KEYS may hold a module `:dir' name and `java-kit-app--start-process' keys."
     (while (and (not (funcall predicate)) (< (float-time) deadline))
       (accept-process-output nil 0.05))
     (funcall predicate)))
+
+(ert-deftest java-kit-test-build-recompile-keeps-module-jdk-and-output ()
+  (java-kit-test--with-temp-directory root
+    (let ((process-environment (cons "JAVA_HOME=/other" process-environment))
+          buffers)
+      (unwind-protect
+          (dolist (version '("7" "8" "11"))
+            (let* ((default-directory (expand-file-name (concat version "/app/") root))
+                   (jdk (java-kit-test--fake-jdk (expand-file-name "jdk") version))
+                   (java-kit-project-java-home jdk))
+              (java-kit-test--write-file (expand-file-name "pom.xml"))
+              (java-kit-test--write-file
+               (expand-file-name "mvnw")
+               "echo \"$JAVA_HOME\" >> runs\ncommand -v java >> runs\n")
+              (let ((buffer (java-kit-build "test")))
+                (should-not (memq buffer buffers))
+                (push buffer buffers)
+                (dotimes (attempt 2)
+                  (when (= attempt 1) (with-current-buffer buffer (recompile)))
+                  (should (java-kit-test--wait-for
+                           (lambda () (not (get-buffer-process buffer)))))))
+              (let ((expected (list jdk (expand-file-name "bin/java" jdk))))
+                (with-temp-buffer
+                  (insert-file-contents "runs")
+                  (should (equal (append expected expected)
+                                 (split-string (buffer-string) "\n" t)))))))
+        (mapc #'kill-buffer buffers)))))
+
+(defun java-kit-test--kill-output (context kind)
+  "Dispose of CONTEXT's KIND process and buffer without firing callbacks."
+  (when-let* ((buffer (get-buffer (java-kit--output-buffer-name context kind))))
+    (when-let* ((process (get-buffer-process buffer)))
+      (set-process-sentinel process #'ignore)
+      (delete-process process))
+    (kill-buffer buffer)))
 
 (ert-deftest java-kit-test-app-stop-lets-the-process-shut-down ()
   (java-kit-test--with-temp-directory root
@@ -984,8 +1028,7 @@ KEYS may hold a module `:dir' name and `java-kit-app--start-process' keys."
             (should (equal '(first second) (nreverse order)))
             (should (file-exists-p marker))
             (should-not (java-kit-app--live-service context 'spring-boot)))
-        (when-let* ((buffer (get-buffer "*java-kit spring-boot:app*")))
-          (kill-buffer buffer))))))
+        (java-kit-test--kill-output context 'spring-boot)))))
 
 (ert-deftest java-kit-test-app-stop-kills-a-process-that-ignores-termination ()
   (java-kit-test--with-temp-directory root
@@ -1005,8 +1048,7 @@ KEYS may hold a module `:dir' name and `java-kit-app--start-process' keys."
             (should (java-kit-test--wait-for (lambda () stopped)))
             (should-not (process-live-p process))
             (should-not (java-kit-app--live-service context 'tomcat)))
-        (when-let* ((buffer (get-buffer "*java-kit tomcat:app*")))
-          (kill-buffer buffer))))))
+        (java-kit-test--kill-output context 'tomcat)))))
 
 (ert-deftest java-kit-test-app-stop-continues-at-once-without-a-process ()
   (let ((java-kit-app--services (make-hash-table :test #'equal))
@@ -1044,6 +1086,7 @@ KEYS may hold a module `:dir' name and `java-kit-app--start-process' keys."
            (java-kit-app-stop-timeout 5)
            (java-kit-tomcat-port 8080)
            (base "/instances/shared")
+           (java-kit-project-java-home (java-kit-test--fake-jdk root "11"))
            (current nil)
            (builds nil)
            (failures nil)
@@ -1074,8 +1117,8 @@ KEYS may hold a module `:dir' name and `java-kit-app--start-process' keys."
                            (push (plist-get (nthcdr 4 arguments) :on-success)
                                  builds)
                          (apply start-process arguments))))
-                    ((symbol-function 'java-kit-app--deploy-war)
-                     (lambda (_context _base) "war"))
+                    ((symbol-function 'java-kit-app--war) (lambda (_) "app.war"))
+                    ((symbol-function 'java-kit-app--deploy-war) #'ignore)
                     ((symbol-function 'message)
                      (lambda (format-string &rest arguments)
                        (when (string-match-p "failed" format-string)
@@ -1083,7 +1126,7 @@ KEYS may hold a module `:dir' name and `java-kit-app--start-process' keys."
                                failures))))
                     ;; Like the real function, refuse a busy base or port.
                     ((symbol-function 'java-kit-app--start-tomcat)
-                     (lambda (context _home base _debug _source)
+                     (lambda (context _home base _debug _environment)
                        (when (java-kit-app--tomcat-conflict
                               base java-kit-tomcat-port)
                          (user-error "Port in use"))
@@ -1105,38 +1148,23 @@ KEYS may hold a module `:dir' name and `java-kit-app--start-process' keys."
                               (not (java-kit-app--live-service
                                     (nth 0 contexts) 'tomcat)))))))
             (should-not failures))
-        (maphash (lambda (_key service)
-                   (when (process-live-p (java-kit-app--service-process service))
-                     (delete-process (java-kit-app--service-process service))))
-                 java-kit-app--services)
-        (dolist (name '("a" "b" "c"))
-          (when-let* ((buffer (get-buffer (format "*java-kit tomcat:%s*" name))))
-            (kill-buffer buffer)))))))
+        (dolist (context contexts)
+          (java-kit-test--kill-output context 'tomcat))))))
 
 (ert-deftest java-kit-test-spring-boot-restart-keeps-the-requested-project ()
-  (let ((context '(:name "a"))
-        (source (generate-new-buffer " restart-source"))
-        continuation runs)
-    (unwind-protect
-        (cl-letf (((symbol-function 'java-kit-project-context)
-                   (lambda (&optional _directory) context))
-                  ((symbol-function 'java-kit-app--stop)
-                   (lambda (_context _kind &optional _quiet on-stopped)
-                     (setq continuation on-stopped)))
-                  ((symbol-function 'java-kit-app--run-spring)
-                   (lambda (run-context debug run-source)
-                     (push (list run-context debug run-source) runs))))
-          (with-current-buffer source
-            (java-kit-spring-boot-restart 'debug))
-          ;; Nothing runs until the old process has exited.
-          (should-not runs)
-          ;; Meanwhile the source buffer is gone and another project is
-          ;; current; the restart still targets the project it was asked for.
-          (kill-buffer source)
-          (setq context '(:name "b"))
-          (funcall continuation)
-          (should (equal (list (list '(:name "a") 'debug source)) runs)))
-      (when (buffer-live-p source) (kill-buffer source)))))
+  (let ((context '(:name "a")) continuation run)
+    (cl-letf (((symbol-function 'java-kit-project-context)
+               (lambda () context))
+              ((symbol-function 'java-kit-app--stop)
+               (lambda (_context _kind _quiet on-stopped)
+                 (setq continuation on-stopped)))
+              ((symbol-function 'java-kit-app--run-spring)
+               (lambda (project debug) (setq run (list project debug)))))
+      (java-kit-spring-boot-restart 'debug)
+      (should-not run)
+      (setq context '(:name "b"))
+      (funcall continuation)
+      (should (equal '((:name "a") debug) run)))))
 
 (ert-deftest java-kit-test-app-continuations-run-in-the-requesting-buffer ()
   (java-kit-test--with-temp-directory root
@@ -1148,6 +1176,7 @@ KEYS may hold a module `:dir' name and `java-kit-app--start-process' keys."
            (context (java-kit-test--start-shell-service
                      root "trap 'exit 0' TERM; while :; do sleep 0.05; done"
                      'spring-boot))
+           (build-context (list :name "build" :module-root root))
            stop-buffer success-buffer)
       (unwind-protect
           (progn
@@ -1161,19 +1190,16 @@ KEYS may hold a module `:dir' name and `java-kit-app--start-process' keys."
             ;; A finished build continues in the buffer that started it.
             (with-current-buffer requester
               (java-kit-app--start-process
-               (list :name "build" :module-root (file-name-as-directory root))
+               build-context
                'spring-build '("true") 'building
-               :source-buffer requester
                :on-success (lambda () (setq success-buffer (current-buffer)))))
             (set-buffer other)
             (should (java-kit-test--wait-for (lambda () success-buffer)))
             (should (eq requester success-buffer)))
         (kill-buffer requester)
         (kill-buffer other)
-        (when-let* ((buffer (get-buffer "*java-kit spring-build:build*")))
-          (kill-buffer buffer))
-        (when-let* ((buffer (get-buffer "*java-kit spring-boot:app*")))
-          (kill-buffer buffer))))))
+        (java-kit-test--kill-output build-context 'spring-build)
+        (java-kit-test--kill-output context 'spring-boot)))))
 
 (ert-deftest java-kit-test-app-continuation-is-skipped-when-requester-is-closed ()
   (java-kit-test--with-temp-directory root
@@ -1199,8 +1225,7 @@ KEYS may hold a module `:dir' name and `java-kit-app--start-process' keys."
             (sleep-for 0.2)
             (should-not ran))
         (kill-buffer other)
-        (when-let* ((buffer (get-buffer "*java-kit spring-boot:app*")))
-          (kill-buffer buffer))))))
+        (java-kit-test--kill-output context 'spring-boot)))))
 
 (ert-deftest java-kit-test-debug-main-public-workflow-builds-dape-launch ()
   (java-kit-test--with-temp-directory root
@@ -1603,31 +1628,32 @@ KEYS may hold a module `:dir' name and `java-kit-app--start-process' keys."
       (cl-letf (((symbol-function 'java-kit--project-java-program) (lambda (_) "/jdk/bin/java")))
         (dolist (method '(nil "check(java.lang.String)"))
           (let* ((context (list :module-root root))
-                 (command (java-kit--junit-command context '("/test classes") "p.Test" method))
+                 (launch (java-kit--junit-console-launch '("/test classes") "p.Test" method))
                  (config (java-kit-debug--test-config context '("/test classes") "p.Test" method)))
-            (should (equal (nth 3 command) (aref (plist-get config :classPaths) 0)))
-            (should (equal (nthcdr 4 command)
+            (should (equal (car launch) (aref (plist-get config :classPaths) 0)))
+            (should (equal (cdr launch)
                            (split-string-and-unquote (plist-get config :args))))))))))
 
 (ert-deftest java-kit-test-spring-public-command-schedules-build-then-run ()
-  (let ((context (list :name "sample" :module-root "/tmp/sample/"
-                       :build-system 'gradle :wrapper "/tmp/sample/gradlew"))
-        captured)
-    (cl-letf (((symbol-function 'java-kit-project-context)
-               (lambda (&optional _directory) context))
-              ((symbol-function 'java-kit-app--live-service)
-               (lambda (_context _kind) nil))
-              ((symbol-function 'java-kit-app--build-arguments)
-               (lambda (_context purpose)
-                 (should (eq purpose 'spring-boot))
-                 '("gradlew" "bootJar" "-x" "test")))
-              ((symbol-function 'java-kit-app--start-process)
-               (lambda (&rest arguments) (setq captured arguments))))
-      (java-kit-spring-boot-run t))
-    (should (equal '("gradlew" "bootJar" "-x" "test")
-                   (nth 2 captured)))
-    (should (eq 'spring-build (nth 1 captured)))
-    (should (functionp (plist-get (nthcdr 4 captured) :on-success)))))
+  (java-kit-test--with-temp-directory root
+    (let* ((default-directory (file-name-as-directory root))
+           (jdk (java-kit-test--fake-jdk (expand-file-name "jdk") "1.8.0_301"))
+           (calls 0)
+           (java-kit-project-java-home (lambda (_) (cl-incf calls) jdk))
+           (java-kit-spring-boot-jar "dist/app.jar")
+           builds)
+      (java-kit-test--write-file (expand-file-name "build.gradle"))
+      (java-kit-test--write-file (expand-file-name java-kit-spring-boot-jar))
+      (cl-letf (((symbol-function 'java-kit-app--start-process)
+                 (lambda (_context kind command _status &rest args)
+                   (push (list kind command (plist-get args :environment)) builds)
+                   (when-let* ((next (plist-get args :on-success))) (funcall next)))))
+        (java-kit-spring-boot-run t))
+      (pcase-let ((`((spring-boot ,run ,runtime) (spring-build ,build ,env)) builds))
+        (should (equal build '("gradle" "bootJar" "-x" "test")))
+        (should (equal (car run) (expand-file-name "bin/java" jdk)))
+        (should (equal runtime env))
+        (should (= calls 1))))))
 
 (ert-deftest java-kit-test-installer-discovers-newest-milestone-version ()
   (let ((index
@@ -2327,8 +2353,7 @@ A nil MAIN-CLASS gives a manifest without launcher; `none' omits the manifest."
          (expand-file-name (if (eq system 'maven) "mvnw" "gradlew") root)
          "#!/bin/sh\nprintf '%s\\n' \"$@\" > args.txt\n" #o755)
         (unwind-protect
-            (cl-letf (((symbol-function 'java-kit-project-process-environment)
-                       (lambda (_) process-environment)))
+            (cl-letf (((symbol-function 'java-kit-resolve-project-java-home) #'ignore))
               (with-temp-buffer
                 (setq default-directory (file-name-as-directory root))
                 (setq-local java-kit-build-arguments options)
@@ -2349,6 +2374,7 @@ A nil MAIN-CLASS gives a manifest without launcher; `none' omits the manifest."
     (let* ((wrapper (java-kit-test--write-file
                      (expand-file-name "wrapper" root) "#!/bin/sh\n" #o755))
            (java-kit-build-arguments '("-Dprofile=dev"))
+           (java-kit-project-java-home (java-kit-test--fake-jdk root "11"))
            (java-kit-spring-boot-build-task nil)
            (java-kit-tomcat-build-task nil)
            calls)
@@ -2387,16 +2413,11 @@ A nil MAIN-CLASS gives a manifest without launcher; `none' omits the manifest."
            (base (expand-file-name "tomcat" root))
            (java-kit-tomcat-context-name "ROOT")
            (java-kit-spring-boot-jar "dist/custom.jar")
-           (java-kit-tomcat-war "dist/custom.war")
-           launched)
+           (java-kit-tomcat-war "dist/custom.war"))
       (make-directory (expand-file-name "webapps" base) t)
       (java-kit-test--write-file (expand-file-name "target/newer.war" root) "wrong")
-      (cl-letf (((symbol-function 'java-kit-app--spring-command)
-                 (lambda (_context file _debug) (setq launched file) '("java")))
-                ((symbol-function 'java-kit-app--start-process) #'ignore))
-        (java-kit-app--start-spring context nil (current-buffer)))
-      (should (equal jar launched))
-      (let ((destination (java-kit-app--deploy-war context base)))
+      (should (equal jar (java-kit-app--spring-boot-jar context)))
+      (let ((destination (java-kit-app--deploy-war context base (java-kit-app--war context))))
         (should (equal (expand-file-name "webapps/ROOT.war" base) destination))
         (should (equal "chosen" (with-temp-buffer
                                   (insert-file-contents destination) (buffer-string)))))

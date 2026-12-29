@@ -176,20 +176,11 @@ Nil finds the newest WAR in target or build/libs."
 (defvar java-kit-app--mode-line-entry '("" java-kit-app--mode-line)
   "Entry installed in `global-mode-string' while services are live.")
 
-(defun java-kit-app--safe-name (name)
-  "Return NAME sanitized for a generated directory component."
-  (let ((safe (replace-regexp-in-string
-               "[^[:alnum:]._-]+" "-" (or name ""))))
-    (if (string-empty-p safe) "project" safe)))
-
 (defun java-kit-tomcat-project-base (context)
   "Return the isolated Tomcat runtime base for CONTEXT."
-  (let* ((scope (java-kit--module-scope context))
-         (name (java-kit-app--safe-name (plist-get context :name)))
-         (hash (substring (secure-hash 'sha1 scope) 0 8)))
-    (expand-file-name
-     (format "%s-%s-%d" name hash java-kit-tomcat-port)
-     java-kit-tomcat-instance-directory)))
+  (expand-file-name
+   (format "%s-%d" (java-kit--module-label context) java-kit-tomcat-port)
+   java-kit-tomcat-instance-directory))
 
 (defun java-kit-app--managed-tomcat-base-p (base)
   "Return non-nil when BASE belongs to java-kit's instance directory."
@@ -323,9 +314,12 @@ may repeat the startup message."
       (java-kit-app--refresh-mode-line)
       (cond
        ((and success (java-kit-app--service-on-success service))
-        (funcall (java-kit-app--in-buffer
-                  (java-kit-app--service-source-buffer service)
-                  (java-kit-app--service-on-success service))))
+        (condition-case err
+            (funcall (java-kit-app--in-buffer
+                      (java-kit-app--service-source-buffer service)
+                      (java-kit-app--service-on-success service)))
+          (user-error
+           (java-kit-app--notify "java-kit" (error-message-string err)))))
        ((and (not stopping) (not success))
         (java-kit-app--notify
          "java-kit process"
@@ -336,14 +330,13 @@ may repeat the startup message."
 
 (cl-defun java-kit-app--start-process
     (context kind command status
-             &key ready-regexp debug port debug-port base environment
-             source-buffer on-success)
+             &key ready-regexp debug port debug-port base environment on-success)
   "Start COMMAND for CONTEXT and register it as KIND with STATUS.
 
 READY-REGEXP marks the process running.  DEBUG, PORT, and DEBUG-PORT describe
 its endpoints.  BASE identifies an external server runtime instance.
-ENVIRONMENT overrides its subprocess environment, SOURCE-BUFFER retains editor
-context, and ON-SUCCESS runs after a successful finite process."
+ENVIRONMENT overrides its subprocess environment.  ON-SUCCESS runs in the
+requesting buffer after a successful finite process."
   (when (java-kit-app--live-service context kind)
     (user-error "%s is already active for %s"
                 kind (plist-get context :name)))
@@ -351,11 +344,9 @@ context, and ON-SUCCESS runs after a successful finite process."
     (user-error "Program is not executable: %s" (car command)))
   (let* ((key (java-kit-app--key context kind))
          (scope (java-kit--module-scope context))
-         (buffer-name (format "*java-kit %s:%s*"
-                              kind (plist-get context :name)))
+         (buffer-name (java-kit--output-buffer-name context kind))
          (buffer (get-buffer-create buffer-name))
-         (process-environment
-          (or environment (java-kit-project-process-environment context)))
+         (process-environment (or environment process-environment))
          service)
     (with-current-buffer buffer
       (let ((inhibit-read-only t))
@@ -365,8 +356,7 @@ context, and ON-SUCCESS runs after a successful finite process."
     (let* ((default-directory scope)
            (process
             (make-process
-             :name (format "java-kit-%s-%s"
-                           kind (substring (secure-hash 'sha1 scope) 0 8))
+             :name buffer-name
              :buffer buffer
              :command command
              :connection-type 'pipe
@@ -380,7 +370,7 @@ context, and ON-SUCCESS runs after a successful finite process."
             (java-kit-app--service-create
              :key key :kind kind :context context :process process
              :status status :debug debug :port port :debug-port debug-port
-             :source-buffer (or source-buffer (current-buffer))
+             :source-buffer (current-buffer)
              :base base
              :ready-regexp ready-regexp :output-tail ""
              :on-success on-success))
@@ -390,16 +380,11 @@ context, and ON-SUCCESS runs after a successful finite process."
       service)))
 
 (defun java-kit-app--in-buffer (buffer function)
-  "Return a thunk calling FUNCTION in BUFFER, the buffer that requested it.
-Process callbacks otherwise run in an arbitrary buffer, which would resolve
-buffer-local settings such as the project JDK for the wrong project.  When
-BUFFER has been killed those settings are gone, so the thunk reports that
-and does nothing instead of falling back to whichever buffer is current."
+  "Return a thunk to call FUNCTION with BUFFER's local settings."
   (lambda ()
-    (cond
-     ((null buffer) (funcall function))
-     ((buffer-live-p buffer) (with-current-buffer buffer (funcall function)))
-     (t (message "java-kit: skipped a pending action; its source buffer was closed")))))
+    (if (buffer-live-p buffer)
+        (with-current-buffer buffer (funcall function))
+      (message "java-kit: skipped a pending action; its source buffer was closed"))))
 
 (defun java-kit-app--finish-stop (process)
   "Run the continuations waiting for PROCESS to stop, once."
@@ -534,10 +519,10 @@ Without `unzip' nothing can be judged, so every JAR qualifies."
         (or jar
             (user-error "No runnable Spring Boot JAR found under %s" directory)))))
 
-(defun java-kit-app--spring-command (context jar debug)
-  "Return the Spring Boot command for CONTEXT, JAR, and DEBUG mode."
+(defun java-kit-app--spring-command (java jar debug)
+  "Return the Spring Boot command for executable JAVA, JAR, and DEBUG mode."
   (append
-   (list (java-kit--project-java-program context))
+   (list java)
    java-kit-spring-boot-jvm-arguments
    (when debug
      (list
@@ -547,32 +532,26 @@ Without `unzip' nothing can be judged, so every JAR qualifies."
    (list "-jar" jar)
    java-kit-spring-boot-arguments))
 
-(defun java-kit-app--start-spring (context debug source-buffer)
-  "Start a built Spring Boot app for CONTEXT in DEBUG mode from SOURCE-BUFFER."
-  (let ((jar (java-kit-app--spring-boot-jar context)))
-    (java-kit-app--start-process
-     context 'spring-boot
-     (java-kit-app--spring-command context jar debug)
-     'starting
-     :ready-regexp "Started .* in"
-     :debug debug
-     :port java-kit-spring-boot-port
-     :debug-port (and debug java-kit-spring-boot-debug-port)
-     :source-buffer source-buffer)))
-
-(defun java-kit-app--run-spring (context debug source-buffer)
-  "Build, then run CONTEXT's Spring Boot module in DEBUG mode from SOURCE-BUFFER."
+(defun java-kit-app--run-spring (context debug)
+  "Build and run CONTEXT's Spring Boot module, enabling JDWP if DEBUG."
   (when (java-kit-app--live-service context 'spring-boot)
     (user-error "Spring Boot is already active for %s"
                 (plist-get context :name)))
-  (java-kit-app--start-process
-   context 'spring-build
-   (java-kit-app--build-arguments context 'spring-boot)
-   'building
-   :source-buffer source-buffer
-   :on-success
-   (lambda ()
-     (java-kit-app--start-spring context debug source-buffer))))
+  (let ((environment (java-kit-project-process-environment context)))
+    (java-kit-app--start-process
+     context 'spring-build (java-kit-app--build-arguments context 'spring-boot)
+     'building :environment environment
+     :on-success
+     (lambda ()
+       (let ((jar (java-kit-app--spring-boot-jar context))
+             (java (java-kit--project-java-program context environment)))
+         (java-kit-app--start-process
+          context 'spring-boot (java-kit-app--spring-command java jar debug)
+          'starting :environment environment
+          :ready-regexp "Started .* in"
+          :debug debug
+          :port java-kit-spring-boot-port
+          :debug-port (and debug java-kit-spring-boot-debug-port)))))))
 
 ;;;###autoload
 (defun java-kit-spring-boot-run (&optional debug)
@@ -581,8 +560,7 @@ Without `unzip' nothing can be judged, so every JAR qualifies."
 With prefix argument DEBUG, enable JDWP on
 `java-kit-spring-boot-debug-port'."
   (interactive "P")
-  (java-kit-app--run-spring (java-kit-project-context) debug
-                            (current-buffer)))
+  (java-kit-app--run-spring (java-kit-project-context) debug))
 
 ;;;###autoload
 (defun java-kit-spring-boot-stop ()
@@ -596,15 +574,13 @@ With prefix argument DEBUG, enable JDWP on
 
 With prefix argument DEBUG, enable JDWP."
   (interactive "P")
-  (let ((context (java-kit-project-context))
-        (source (current-buffer)))
+  (let ((context (java-kit-project-context)))
     (java-kit-app--stop
      context 'spring-boot t
-     (lambda ()
-       (java-kit-app--run-spring context debug source)))))
+     (lambda () (java-kit-app--run-spring context debug)))))
 
 (defun java-kit-app--tomcat-home-p (directory)
-  "Return non-nil when DIRECTORY contains a Tomcat launcher."
+  "Return non-nil for a DIRECTORY with a Tomcat launcher."
   (and (stringp directory)
        (file-directory-p directory)
        (file-regular-p (expand-file-name "bin/catalina.sh" directory))))
@@ -777,24 +753,17 @@ project-aware customization resolver."
     (append (if (file-executable-p script) (list script) (list "sh" script))
             (if debug '("jpda" "run") '("run")))))
 
-(defun java-kit-app--tomcat-process-environment (context home base debug)
-  "Return the Tomcat environment for CONTEXT, HOME, BASE, and DEBUG mode."
-  (let* ((environment (java-kit-project-process-environment context))
-         (tomcat-java-home (java-kit-app--tomcat-java-home context)))
-    (when tomcat-java-home
-      (setq environment
-            (java-kit--environment-with-java-home
-             tomcat-java-home environment)))
-    (setq environment
-          (java-kit--environment-merge
-           environment
-           (list (concat "CATALINA_HOME=" home)
-                 (concat "CATALINA_BASE=" base))))
-    (if debug
-        (java-kit--environment-merge
-         environment
-         (list (format "JPDA_ADDRESS=%d" java-kit-tomcat-debug-port)))
-      environment)))
+(defun java-kit-app--tomcat-process-environment (context home base debug environment)
+  "Adapt CONTEXT's build ENVIRONMENT for Tomcat HOME, BASE, and DEBUG mode."
+  (java-kit--environment-merge
+   environment
+   (append
+    (when-let* ((jdk (java-kit-app--tomcat-java-home context)))
+      (java-kit--jdk-environment jdk environment))
+    (list (concat "CATALINA_HOME=" home)
+          (concat "CATALINA_BASE=" base))
+    (when debug
+      (list (format "JPDA_ADDRESS=%d" java-kit-tomcat-debug-port))))))
 
 (defun java-kit-app--tomcat-conflict (base port)
   "Return a live java-kit Tomcat service using BASE or PORT."
@@ -820,20 +789,22 @@ project-aware customization resolver."
 
 (defun java-kit-app--war (context)
   "Return the built WAR artifact for CONTEXT."
-  (or (java-kit--artifact-path java-kit-tomcat-war context)
-      (let* ((root (plist-get context :module-root))
-             (directory
-              (pcase (plist-get context :build-system)
-                ('maven (expand-file-name "target" root))
-                ('gradle (expand-file-name "build/libs" root))))
-             (war (java-kit-app--newest-artifact
-                   directory "\\.war\\'" "\\(?:-sources\\|-javadoc\\)\\.war\\'")))
-        (or war (user-error "No WAR artifact found under %s" directory)))))
+  (let* ((root (plist-get context :module-root))
+         (directory (pcase (plist-get context :build-system)
+                      ('maven (expand-file-name "target" root))
+                      ('gradle (expand-file-name "build/libs" root))))
+         (war (or java-kit-tomcat-war
+                  (java-kit-app--newest-artifact
+                   directory "\\.war\\'" "\\(?:-sources\\|-javadoc\\)\\.war\\'"))))
+    (unless war
+      (user-error "No WAR artifact found under %s" directory))
+    (unless (string-suffix-p ".war" war)
+      (user-error "Expected a .war file: %s" war))
+    (java-kit--artifact-path war context)))
 
-(defun java-kit-app--deploy-war (context base)
-  "Copy CONTEXT's built WAR into Tomcat BASE and return its destination."
-  (let* ((war (java-kit-app--war context))
-         (configured-name
+(defun java-kit-app--deploy-war (context base war)
+  "Copy WAR into Tomcat BASE for CONTEXT and return its destination."
+  (let* ((configured-name
           (java-kit--configured-value java-kit-tomcat-context-name context))
          (file-name
           (if (and configured-name (not (string-empty-p configured-name)))
@@ -845,26 +816,22 @@ project-aware customization resolver."
     (copy-file war destination t)
     destination))
 
-(defun java-kit-app--start-tomcat (context home base debug source-buffer)
-  "Start Tomcat HOME and BASE for CONTEXT in DEBUG mode from SOURCE-BUFFER."
+(defun java-kit-app--start-tomcat (context home base debug environment)
+  "Start Tomcat HOME and BASE for CONTEXT in DEBUG mode with ENVIRONMENT."
   (when-let* ((conflict
                (java-kit-app--tomcat-conflict base java-kit-tomcat-port)))
     (user-error "Tomcat base %s or port %d is already managed for %s"
                 base java-kit-tomcat-port
                 (plist-get (java-kit-app--service-context conflict) :name)))
-  (let ((environment
-         (java-kit-app--tomcat-process-environment
-          context home base debug)))
-    (java-kit-app--start-process
-     context 'tomcat (java-kit-app--tomcat-command home debug)
-     'starting
-     :ready-regexp "Server startup in"
-     :debug debug
-     :port java-kit-tomcat-port
-     :debug-port (and debug java-kit-tomcat-debug-port)
-     :base base
-     :environment environment
-     :source-buffer source-buffer)))
+  (java-kit-app--start-process
+   context 'tomcat (java-kit-app--tomcat-command home debug)
+   'starting
+   :ready-regexp "Server startup in"
+   :debug debug
+   :port java-kit-tomcat-port
+   :debug-port (and debug java-kit-tomcat-debug-port)
+   :base base
+   :environment environment))
 
 (defun java-kit-app--stop-tomcat-owners (context base then)
   "Stop the Tomcat services holding CONTEXT's slot or BASE's port, then THEN.
@@ -888,21 +855,20 @@ With prefix argument DEBUG, start Tomcat in JPDA mode."
   (let* ((context (java-kit-project-context))
          (home (java-kit-app--tomcat-home context))
          (base (java-kit-app--tomcat-base context home))
-         (source-buffer (current-buffer)))
+         (environment (java-kit-project-process-environment context)))
     (java-kit-app--start-process
-     context 'tomcat-build
-     (java-kit-app--build-arguments context 'tomcat)
-     'building
-     :source-buffer source-buffer
+     context 'tomcat-build (java-kit-app--build-arguments context 'tomcat)
+     'building :environment environment
      :on-success
      (lambda ()
-       (java-kit-app--stop-tomcat-owners
-        context base
-        (lambda ()
-          (let ((destination (java-kit-app--deploy-war context base)))
-            (message "Deployed %s" destination))
-          (java-kit-app--start-tomcat
-           context home base debug source-buffer)))))))
+       (let ((war (java-kit-app--war context))
+             (runtime (java-kit-app--tomcat-process-environment
+                       context home base debug environment)))
+         (java-kit-app--stop-tomcat-owners
+          context base
+          (lambda ()
+            (message "Deployed %s" (java-kit-app--deploy-war context base war))
+            (java-kit-app--start-tomcat context home base debug runtime))))))))
 
 ;;;###autoload
 (defun java-kit-tomcat-stop ()
