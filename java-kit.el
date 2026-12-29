@@ -109,7 +109,8 @@ The Microsoft Java debug adapter plugin can be configured here."
 (defcustom java-kit-jdtls-extra-initialization-options nil
   "Extra JDTLS initialization options.
 
-This plist is shallowly merged into java-kit's default options."
+Top-level keys override the defaults.  Settings under :java inherit
+the project JDK unless :home is set explicitly."
   :type 'plist
   :group 'java-kit)
 
@@ -281,7 +282,7 @@ Each entry has the form `NAME=VALUE'."
        (file-name-directory path)))))
 
 (defun java-kit--has-project-marker-p (directory)
-  "Return non-nil when DIRECTORY contains a known project marker."
+  "Return non-nil for a DIRECTORY with a known project marker."
   (seq-some (lambda (marker)
               (file-exists-p (expand-file-name marker directory)))
             java-kit--project-markers))
@@ -379,6 +380,17 @@ Java project without Maven or Gradle metadata."
   (file-name-as-directory
    (expand-file-name (plist-get context :module-root))))
 
+(defun java-kit--module-label (context)
+  "Return a short, path-specific label for CONTEXT's buffers and files."
+  (let ((name (replace-regexp-in-string
+               "[^[:alnum:]._-]+" "-" (or (plist-get context :name) ""))))
+    (format "%s-%s" (if (string-empty-p name) "project" name)
+            (substring (secure-hash 'sha1 (java-kit--module-scope context)) 0 8))))
+
+(defun java-kit--output-buffer-name (context operation)
+  "Return the output buffer name for OPERATION in CONTEXT."
+  (format "*java-kit %s:%s*" operation (java-kit--module-label context)))
+
 (defun java-kit--configured-value (value context)
   "Resolve customizable VALUE for CONTEXT."
   (if (functionp value)
@@ -395,23 +407,10 @@ Java project without Maven or Gradle metadata."
                     (directory-file-name destination))
              (file-in-directory-p target destination)))))
 
-(defun java-kit--read-first-line (file)
-  "Return the first non-empty line from FILE, trimmed."
-  (when (file-readable-p file)
-    (with-temp-buffer
-      (insert-file-contents file)
-      (goto-char (point-min))
-      (when (re-search-forward "[^[:space:]].*" nil t)
-        (string-trim (match-string 0))))))
-
 (defun java-kit--extract-java-major (value)
   "Extract a Java major-version string from VALUE."
-  (when (and value (not (string-empty-p value)))
-    (cond
-     ((string-match "\\(?:^\\|[^0-9]\\)1[._]\\([0-9]+\\)" value)
-      (match-string 1 value))
-     ((string-match "\\([0-9]+\\)" value)
-      (match-string 1 value)))))
+  (when (and value (string-match "\\(?:1[._]\\)?\\([0-9]+\\)" value))
+    (match-string 1 value)))
 
 (defun java-kit--file-match (file regexp)
   "Return the first matching group for REGEXP in FILE."
@@ -624,108 +623,54 @@ explicit compiler plugin setting beats the property of the same name, and
 
 (defun java-kit--gradle-java-version (module-root)
   "Return the declared Java version under MODULE-ROOT."
-  (let ((build-file (or
-                     (let ((file (expand-file-name
-                                  "build.gradle.kts" module-root)))
-                       (and (file-readable-p file) file))
-                     (let ((file (expand-file-name
-                                  "build.gradle" module-root)))
-                       (and (file-readable-p file) file)))))
-    (when build-file
-      (java-kit--extract-java-major
-       (or
-        (java-kit--file-match
-         build-file
-         "sourceCompatibility[[:space:]]*=[[:space:]]*\\(?:JavaVersion\\.VERSION_\\)?[\"']?\\([^\"' )\n]+\\)")
-        (java-kit--file-match
-         build-file
-         "JavaLanguageVersion\\.of([[:space:]]*\\([0-9]+\\)"))))))
+  (when-let* ((build-file (locate-file "build.gradle" (list module-root) '(".kts" ""))))
+    (java-kit--extract-java-major
+     (or
+      (java-kit--file-match
+       build-file
+       "sourceCompatibility[[:space:]]*=[[:space:]]*\\(?:JavaVersion\\.VERSION_\\)?[\"']?\\([^\"' )\n]+\\)")
+      (java-kit--file-match
+       build-file
+       "JavaLanguageVersion\\.of([[:space:]]*\\([0-9]+\\)")))))
 
-(defun java-kit--tool-versions-java (file)
-  "Return the Java entry from asdf/mise FILE."
-  (java-kit--file-match
-   file "^[[:space:]]*java[[:space:]]+\\([^[:space:]\n]+\\)"))
+(defun java-kit--project-file-match (context name regexp)
+  "Match REGEXP in NAME, preferring CONTEXT's module over the project root."
+  (let ((dirs (list (plist-get context :module-root) (plist-get context :root))))
+    (when-let* ((file (locate-file name (delete-dups (delq nil dirs)))))
+      (java-kit--file-match file regexp))))
 
 (defun java-kit--declared-java-version (context)
   "Return the Java major version declared by CONTEXT."
-  (let* ((configured (java-kit--configured-value
-                      java-kit-project-java-version context))
-         (module-root (plist-get context :module-root))
-         (root (plist-get context :root))
-         (java-version-file (or
-                             (let ((file (expand-file-name
-                                          ".java-version" module-root)))
-                               (and (file-readable-p file) file))
-                             (let ((file (expand-file-name
-                                          ".java-version" root)))
-                               (and (file-readable-p file) file))))
-         (tool-versions-file (or
-                              (let ((file (expand-file-name
-                                           ".tool-versions" module-root)))
-                                (and (file-readable-p file) file))
-                              (let ((file (expand-file-name
-                                           ".tool-versions" root)))
-                                (and (file-readable-p file) file))))
-         (sdkman-file (or
-                       (let ((file (expand-file-name ".sdkmanrc" module-root)))
-                         (and (file-readable-p file) file))
-                       (let ((file (expand-file-name ".sdkmanrc" root)))
-                         (and (file-readable-p file) file))))
-         (build-system (plist-get context :build-system)))
-    (java-kit--extract-java-major
-     (or configured
-         (and java-version-file
-              (java-kit--read-first-line java-version-file))
-         (and tool-versions-file
-              (java-kit--tool-versions-java tool-versions-file))
-         (and sdkman-file
-              (java-kit--file-match
-               sdkman-file
-               "^[[:space:]]*java=\\([^[:space:]\n]+\\)"))
-         (pcase build-system
-           ('maven (java-kit--maven-java-version
-                    (plist-get context :build-file)))
-           ('gradle (java-kit--gradle-java-version module-root)))))))
+  (java-kit--extract-java-major
+   (or (java-kit--configured-value java-kit-project-java-version context)
+       (java-kit--project-file-match context ".java-version" "\\([^[:space:]].*\\)")
+       (java-kit--project-file-match
+        context ".tool-versions" "^[[:blank:]]*java[[:blank:]]+\\([^[:space:]]+\\)")
+       (java-kit--project-file-match
+        context ".sdkmanrc" "^[[:blank:]]*java=\\([^[:space:]]+\\)")
+       (pcase (plist-get context :build-system)
+         ('maven (java-kit--maven-java-version (plist-get context :build-file)))
+         ('gradle (java-kit--gradle-java-version (plist-get context :module-root)))))))
 
 (defun java-kit--gradle-java-home (context)
   "Return `org.gradle.java.home' declared by CONTEXT."
-  (let* ((module-root (plist-get context :module-root))
-         (root (plist-get context :root))
-         (properties-file (or
-                           (let ((file (expand-file-name
-                                        "gradle.properties" module-root)))
-                             (and (file-readable-p file) file))
-                           (let ((file (expand-file-name
-                                        "gradle.properties" root)))
-                             (and (file-readable-p file) file)))))
-    (and properties-file
-         (java-kit--file-match
-          properties-file
-          "^[[:space:]]*org\\.gradle\\.java\\.home[[:space:]]*=[[:space:]]*\\(.+\\)$"))))
+  (java-kit--project-file-match
+   context "gradle.properties"
+   "^[[:space:]]*org\\.gradle\\.java\\.home[[:space:]]*=[[:space:]]*\\(.+\\)$"))
 
 (defun java-kit--valid-java-home-p (directory)
-  "Return non-nil when DIRECTORY looks like a JDK home."
+  "Return non-nil for a DIRECTORY with executable java and javac programs."
   (and (stringp directory)
        (file-directory-p directory)
        (file-executable-p (expand-file-name "bin/java" directory))
        (file-executable-p (expand-file-name "bin/javac" directory))))
 
 (defun java-kit--java-home-major (directory)
-  "Return the Java major version provided by DIRECTORY."
-  (when (java-kit--valid-java-home-p directory)
-    (let ((release-file (expand-file-name "release" directory)))
-      (or (and (file-readable-p release-file)
-               (java-kit--extract-java-major
-                (java-kit--file-match
-                 release-file "^JAVA_VERSION=\"\\([^\"]+\\)\"")))
-          (java-kit--extract-java-major
-           (file-name-nondirectory (directory-file-name directory)))))))
-
-(defun java-kit--macos-java-home (version)
-  "Return the macOS JDK home matching VERSION."
-  (seq-find (lambda (home)
-              (equal version (java-kit--java-home-major home)))
-            (java-kit--macos-java-homes)))
+  "Read the major version of an installed JDK in DIRECTORY."
+  (java-kit--extract-java-major
+   (or (java-kit--file-match (expand-file-name "release" directory)
+                             "^JAVA_VERSION=\"\\([^\"]+\\)\"")
+       (file-name-nondirectory (directory-file-name directory)))))
 
 (defun java-kit--linux-java-homes ()
   "Return valid JDK homes found under `/usr/lib/jvm'."
@@ -764,27 +709,19 @@ Each JDK appears once, even when a version manager links to it."
           (push home homes))))
     (nreverse homes)))
 
+(defun java-kit--system-java-homes ()
+  "Return JDKs from the system registry and the current environment."
+  (let ((home (getenv "JAVA_HOME")))
+    (append (pcase system-type
+              ('darwin (java-kit--macos-java-homes))
+              ('gnu/linux (java-kit--linux-java-homes)))
+            (when (java-kit--valid-java-home-p home) (list home))
+            (when-let* ((path (java-kit--java-home-from-path))) (list path)))))
+
 (defun java-kit--installed-java-homes ()
   "Return JDK homes available for interactive project selection."
-  (let ((homes
-         (append
-          (pcase system-type
-            ('darwin (java-kit--macos-java-homes))
-            ('gnu/linux (java-kit--linux-java-homes)))
-          (list (getenv "JAVA_HOME")
-                (java-kit--java-home-from-path))
-          (java-kit--managed-java-homes))))
-    (delete-dups (seq-filter #'java-kit--valid-java-home-p homes))))
-
-(defun java-kit--project-jdk-key (context)
-  "Return the project JDK selection key for CONTEXT."
-  (file-name-as-directory
-   (expand-file-name (plist-get context :module-root))))
-
-(defun java-kit--selected-project-java-home (context)
-  "Return the interactively selected JDK home for CONTEXT."
-  (gethash (java-kit--project-jdk-key context)
-           java-kit--project-java-home-selections))
+  (delete-dups (append (java-kit--system-java-homes)
+                       (java-kit--managed-java-homes))))
 
 (defun java-kit--java-home-from-path ()
   "Infer a JDK home from the `java' executable on PATH."
@@ -799,44 +736,25 @@ Each JDK appears once, even when a version manager links to it."
 
 (defun java-kit--find-java-home (version)
   "Find an installed JDK home matching VERSION."
-  (or (and (eq system-type 'darwin)
-           (java-kit--macos-java-home version))
-      (and (eq system-type 'gnu/linux)
-           (seq-find (lambda (home)
-                       (equal version (java-kit--java-home-major home)))
-                     (java-kit--linux-java-homes)))
-      (let ((environment-home (getenv "JAVA_HOME")))
-        (and (java-kit--valid-java-home-p environment-home)
-             (equal version (java-kit--java-home-major environment-home))
-             environment-home))
-      (let ((path-home (java-kit--java-home-from-path)))
-        (and path-home
-             (equal version (java-kit--java-home-major path-home))
-             path-home))
-      (seq-find (lambda (home)
-                  (equal version (java-kit--java-home-major home)))
-                (java-kit--managed-java-homes))))
+  (let ((matches (lambda (home) (equal version (java-kit--java-home-major home)))))
+    (or (seq-find matches (java-kit--system-java-homes))
+        (seq-find matches (java-kit--managed-java-homes)))))
 
 (defun java-kit-resolve-project-java-home (&optional context)
   "Resolve the JDK home used for project processes in CONTEXT."
   (let* ((context (or context (java-kit-project-context)))
-         (configured (java-kit--configured-value
-                      java-kit-project-java-home context))
-         (gradle-home (and (eq (plist-get context :build-system) 'gradle)
-                           (java-kit--gradle-java-home context)))
-         (declared-version (java-kit--declared-java-version context))
-         (fallback-home (or (getenv "JAVA_HOME")
-                            (java-kit--java-home-from-path)))
-         (selected (java-kit--selected-project-java-home context))
-         (home (or selected configured gradle-home
-                   (and declared-version
-                        (java-kit--find-java-home declared-version))
-                   (and (not declared-version) fallback-home))))
+         (home (or (gethash (java-kit--module-scope context)
+                            java-kit--project-java-home-selections)
+                   (java-kit--configured-value java-kit-project-java-home context)
+                   (and (eq (plist-get context :build-system) 'gradle)
+                        (java-kit--gradle-java-home context))
+                   (if-let* ((version (java-kit--declared-java-version context)))
+                       (or (java-kit--find-java-home version)
+                           (user-error "Could not find an installed JDK %s for %s"
+                                       version (plist-get context :name)))
+                     (or (getenv "JAVA_HOME") (java-kit--java-home-from-path))))))
     (when (and home (not (java-kit--valid-java-home-p home)))
       (user-error "Invalid project JDK home: %s" home))
-    (when (and declared-version (not home))
-      (user-error "Could not find an installed JDK %s for %s"
-                  declared-version (plist-get context :name)))
     (and home (directory-file-name (expand-file-name home)))))
 
 ;;;###autoload
@@ -847,7 +765,7 @@ With prefix argument CLEAR, forget the interactive selection and resume normal
 project detection.  This command never changes global `JAVA_HOME' or `PATH'."
   (interactive "P")
   (let* ((context (java-kit-project-context))
-         (key (java-kit--project-jdk-key context)))
+         (key (java-kit--module-scope context)))
     (if clear
         (progn
           (remhash key java-kit--project-java-home-selections)
@@ -873,51 +791,32 @@ project detection.  This command never changes global `JAVA_HOME' or `PATH'."
 
 (defun java-kit--environment-value (name environment)
   "Return NAME from an ENVIRONMENT list."
-  (when-let* ((entry (seq-find
-                      (lambda (item)
-                        (string-prefix-p (concat name "=") item))
-                      environment)))
-    (substring entry (1+ (length name)))))
+  (let ((process-environment environment))
+    (getenv name)))
 
-(defun java-kit--environment-with-java-home (java-home &optional environment)
-  "Return ENVIRONMENT adjusted to use JAVA-HOME.
+(defun java-kit--jdk-environment (java-home &optional environment)
+  "Return JAVA_HOME and PATH overrides for JAVA-HOME in ENVIRONMENT."
+  (let* ((process-environment (or environment process-environment))
+         (bin (expand-file-name "bin" java-home))
+         (old-bin (when-let* ((home (getenv "JAVA_HOME")))
+                    (expand-file-name "bin" home)))
+         (path (seq-remove
+                (lambda (dir)
+                  (let ((dir (directory-file-name (expand-file-name dir))))
+                    (or (equal dir bin) (equal dir old-bin))))
+                (split-string (or (getenv "PATH") "") path-separator t))))
+    (list (concat "JAVA_HOME=" java-home)
+          (concat "PATH=" (string-join (cons bin path) path-separator)))))
 
-ENVIRONMENT defaults to `process-environment'."
-  (let* ((environment (copy-sequence (or environment process-environment)))
-         (old-java-home (java-kit--environment-value "JAVA_HOME" environment))
-         (old-java-bin (and old-java-home
-                            (directory-file-name
-                             (expand-file-name "bin" old-java-home))))
-         (java-bin (directory-file-name
-                    (expand-file-name "bin" java-home)))
-         (path-parts (split-string
-                      (or (java-kit--environment-value "PATH" environment) "")
-                      path-separator t))
-         (filtered-path
-          (seq-remove
-           (lambda (path)
-             (let ((expanded (directory-file-name (expand-file-name path))))
-               (or (equal expanded java-bin)
-                   (and old-java-bin (equal expanded old-java-bin)))))
-           path-parts))
-         (remaining-environment
-          (seq-remove
-           (lambda (entry)
-             (or (string-prefix-p "JAVA_HOME=" entry)
-                 (string-prefix-p "PATH=" entry)))
-           environment)))
-    (cons (concat "JAVA_HOME=" java-home)
-          (cons (concat "PATH="
-                        (mapconcat #'identity
-                                   (cons java-bin filtered-path)
-                                   path-separator))
-                remaining-environment))))
+(defun java-kit--project-environment (context)
+  "Return the JDK overrides for processes in CONTEXT."
+  (when-let* ((home (java-kit-resolve-project-java-home context)))
+    (java-kit--jdk-environment home)))
 
 (defun java-kit-project-process-environment (&optional context)
   "Return a process environment suitable for CONTEXT."
-  (if-let* ((java-home (java-kit-resolve-project-java-home context)))
-      (java-kit--environment-with-java-home java-home)
-    (copy-sequence process-environment)))
+  (java-kit--environment-merge process-environment
+                               (java-kit--project-environment context)))
 
 (defun java-kit--parse-environment-entry (entry)
   "Parse NAME=VALUE environment ENTRY and return a cons cell."
@@ -930,16 +829,11 @@ ENVIRONMENT defaults to `process-environment'."
 (defun java-kit--environment-merge (environment additions)
   "Return ENVIRONMENT with NAME=VALUE ADDITIONS applied."
   (let ((result (copy-sequence environment)))
-    (dolist (entry additions)
-      (let* ((parsed (java-kit--parse-environment-entry entry))
-             (prefix (concat (car parsed) "=")))
-        (setq result
-              (cons entry
-                    (seq-remove
-                     (lambda (existing)
-                       (string-prefix-p prefix existing))
-                     result)))))
-    result))
+    (dolist (entry additions result)
+      (let ((prefix (concat (car (java-kit--parse-environment-entry entry)) "=")))
+        (setq result (seq-remove (lambda (item) (string-prefix-p prefix item))
+                                 result))
+        (push entry result)))))
 
 (defun java-kit--build-command (context)
   "Return a command list for CONTEXT's build tool."
@@ -966,6 +860,30 @@ ENVIRONMENT defaults to `process-environment'."
   "Convert ARGUMENTS into a safely quoted shell command."
   (mapconcat #'shell-quote-argument arguments " "))
 
+(defvar-local java-kit--compilation-base-environment nil
+  "Caller's `compilation-environment' before java-kit adds command overrides.")
+;; `recompile' resets the mode and its buffer-local variables.
+(put 'java-kit--compilation-base-environment 'permanent-local t)
+
+(defun java-kit--start-compilation (arguments context operation environment)
+  "Run ARGUMENTS for CONTEXT with OPERATION's ENVIRONMENT overrides."
+  (unless (java-kit--command-available-p (car arguments))
+    (user-error "Program is not executable: %s" (car arguments)))
+  (let* ((default-directory (java-kit--module-scope context))
+         (buffer-name (java-kit--output-buffer-name context operation))
+         (base (if (local-variable-p 'java-kit--compilation-base-environment)
+                   java-kit--compilation-base-environment
+                 compilation-environment))
+         (effective (java-kit--environment-merge base environment))
+         (buffer (let ((compilation-environment effective))
+                   (compilation-start (java-kit--shell-command arguments)
+                                      'compilation-mode (lambda (_) buffer-name)))))
+    ;; When BUFFER is also the caller, the let above restores its old value.
+    (with-current-buffer buffer
+      (setq-local compilation-environment effective
+                  java-kit--compilation-base-environment base))
+    buffer))
+
 (defun java-kit--default-task (build-system)
   "Return the configured default task for BUILD-SYSTEM."
   (pcase build-system
@@ -983,19 +901,10 @@ Interactively, prompt for TASK using a build-system-specific default."
          (task (or task
                    (read-string "Task and arguments: "
                                 (java-kit--default-task build-system))))
-         (command-prefix (java-kit--build-command context))
-         (arguments (append command-prefix (split-string-and-unquote task)))
-         (program (car arguments))
-         (default-directory (plist-get context :module-root))
-         (process-environment
-          (java-kit-project-process-environment context))
-         (command (java-kit--shell-command arguments))
-         (buffer-name (format "*java-kit build:%s*"
-                              (plist-get context :name))))
-    (unless (java-kit--command-available-p program)
-      (user-error "Build program is not executable: %s" program))
-    (compilation-start command 'compilation-mode
-                       (lambda (_mode) buffer-name))))
+         (arguments (append (java-kit--build-command context)
+                            (split-string-and-unquote task))))
+    (java-kit--start-compilation arguments context "build"
+                                 (java-kit--project-environment context))))
 
 ;;;###autoload
 (defun java-kit-test ()
@@ -1019,7 +928,7 @@ Interactively, prompt for TASK using a build-system-specific default."
   (expand-file-name buffer-file-name))
 
 (defun java-kit--symbol-range-contains-line-p (symbol line)
-  "Return non-nil when SYMBOL's range contains zero-based LINE."
+  "Return non-nil if zero-based LINE is within SYMBOL's range."
   (when-let* ((range (plist-get symbol :range))
               (start (plist-get range :start))
               (end (plist-get range :end))
@@ -1136,40 +1045,21 @@ Interactively, prompt for TASK using a build-system-specific default."
           (list (eglot-path-to-uri file)))))
     (not (memq answer '(nil :json-false json-false)))))
 
-(defun java-kit--project-java-program (context)
-  "Return the Java executable to use for CONTEXT."
-  (if-let* ((home (java-kit-resolve-project-java-home context)))
+(cl-defun java-kit--project-java-program
+    (context &optional (environment (java-kit--project-environment context)))
+  "Return the Java executable for CONTEXT's project ENVIRONMENT."
+  (if-let* ((home (java-kit--environment-value "JAVA_HOME" environment)))
       (expand-file-name "bin/java" home)
     (or (executable-find "java")
         (user-error "Could not find a Java executable for %s"
                     (plist-get context :name)))))
 
-(defun java-kit--start-java-compilation
-    (arguments context operation &optional environment-additions)
-  "Run Java ARGUMENTS for CONTEXT and label its buffer with OPERATION.
-
-Apply ENVIRONMENT-ADDITIONS only to the new process."
-  (let* ((program (car arguments))
-         (default-directory (plist-get context :module-root))
-         (process-environment
-          (java-kit--environment-merge
-           (java-kit-project-process-environment context)
-           environment-additions))
-         (command (java-kit--shell-command arguments))
-         (buffer-name (format "*java-kit %s:%s*"
-                              operation (plist-get context :name))))
-    (unless (java-kit--command-available-p program)
-      (user-error "Java program is not executable: %s" program))
-    (compilation-start command 'compilation-mode
-                       (lambda (_mode) buffer-name))))
-
-(defun java-kit--main-command (context classpaths class arguments)
-  "Return the Java main command for CONTEXT, CLASSPATHS, CLASS, and ARGUMENTS."
-  (append (list (java-kit--project-java-program context))
-          java-kit-main-jvm-arguments
-          (list "-cp" (mapconcat #'identity classpaths path-separator)
-                class)
-          arguments))
+(defun java-kit--run-java (context operation arguments additions)
+  "Run Java with ARGUMENTS and environment ADDITIONS for OPERATION in CONTEXT."
+  (let ((environment (java-kit--project-environment context)))
+    (java-kit--start-compilation
+     (cons (java-kit--project-java-program context environment) arguments)
+     context operation (append environment additions))))
 
 (defun java-kit--junit-console-launch (classpaths class method)
   "Return the Console JAR and arguments for CLASSPATHS, CLASS and METHOD."
@@ -1181,12 +1071,6 @@ Apply ENVIRONMENT-ADDITIONS only to the new process."
            "--class-path" (mapconcat #'identity classpaths path-separator)
            (if method "--select-method" "--select-class")
            (if method (concat class "#" method) class))))
-
-(defun java-kit--junit-command (context classpaths class method)
-  "Return the JUnit command for CONTEXT, CLASSPATHS, CLASS, and METHOD."
-  (append (list (java-kit--project-java-program context))
-          java-kit-test-jvm-arguments (list "-jar")
-          (java-kit--junit-console-launch classpaths class method)))
 
 ;;;###autoload
 (defun java-kit-run-main (&optional debug)
@@ -1202,11 +1086,13 @@ With prefix argument DEBUG, launch it through JDTLS and Dape."
            (target (java-kit--current-target server file))
            (class (plist-get target :class))
            (classpaths
-            (java-kit--jdtls-classpaths server file "runtime" context))
-           (command (java-kit--main-command
-                     context classpaths class java-kit-main-arguments)))
-      (java-kit--start-java-compilation
-       command context "main" java-kit-main-environment))))
+            (java-kit--jdtls-classpaths server file "runtime" context)))
+      (java-kit--run-java
+       context "main"
+       (append java-kit-main-jvm-arguments
+               (list "-cp" (string-join classpaths path-separator) class)
+               java-kit-main-arguments)
+       java-kit-main-environment))))
 
 ;;;###autoload
 (defun java-kit-run-test (&optional debug)
@@ -1224,13 +1110,12 @@ With prefix argument DEBUG, launch it through JDTLS and Dape."
              (target (java-kit--current-target server file))
              (classpaths
               (java-kit--jdtls-classpaths server file "test" context))
-             (command
-              (java-kit--junit-command
-               context classpaths
-               (plist-get target :class)
-               (plist-get target :method))))
-        (java-kit--start-java-compilation
-         command context "test" java-kit-test-environment)))))
+             (launch (java-kit--junit-console-launch
+                      classpaths (plist-get target :class)
+                      (plist-get target :method))))
+        (java-kit--run-java
+         context "test" (append java-kit-test-jvm-arguments '("-jar") launch)
+         java-kit-test-environment)))))
 
 ;;;###autoload
 (defun java-kit-project-refresh ()
@@ -1321,13 +1206,6 @@ With prefix argument DEBUG, launch it through JDTLS and Dape."
     (delete-directory java-kit-jdt-class-cache-directory t)
     (message "Cleared java-kit JDTLS class cache")))
 
-(defun java-kit--plist-merge (base extra)
-  "Return a shallow merge of plist EXTRA over BASE."
-  (let ((result (copy-sequence base)))
-    (while extra
-      (setq result (plist-put result (pop extra) (pop extra))))
-    result))
-
 (defun java-kit--expanded-bundles ()
   "Return validated absolute paths from `java-kit-jdtls-bundles'."
   (mapcar
@@ -1340,20 +1218,18 @@ With prefix argument DEBUG, launch it through JDTLS and Dape."
 
 (defun java-kit-jdtls-initialization-options (&optional context)
   "Return JDTLS initialization options for CONTEXT."
-  (let* ((context (or context (java-kit-project-context)))
-         (project-java-home
-          (java-kit-resolve-project-java-home context))
-         (bundles (java-kit--expanded-bundles))
-         (options (list :extendedClientCapabilities
-                        (list :classFileContentsSupport t))))
-    (when project-java-home
-      (setq options
-            (plist-put options :settings
-                       `(:java (:home ,project-java-home)))))
-    (when bundles
-      (setq options (plist-put options :bundles (vconcat bundles))))
-    (java-kit--plist-merge
-     options java-kit-jdtls-extra-initialization-options)))
+  (let* ((options (copy-tree java-kit-jdtls-extra-initialization-options))
+         (java (plist-get (plist-get options :settings) :java)))
+    (unless (plist-member options :extendedClientCapabilities)
+      (setf (plist-get options :extendedClientCapabilities)
+            (list :classFileContentsSupport t)))
+    (when-let* (((not (plist-member java :home)))
+                (home (java-kit-resolve-project-java-home context)))
+      (setf (plist-get (plist-get (plist-get options :settings) :java) :home)
+            home))
+    (when (and java-kit-jdtls-bundles (not (plist-member options :bundles)))
+      (setf (plist-get options :bundles) (vconcat (java-kit--expanded-bundles))))
+    options))
 
 (defun java-kit--jdtls-workspace (project-root)
   "Return the JDTLS workspace directory for PROJECT-ROOT."
@@ -1394,11 +1270,7 @@ With prefix argument DEBUG, launch it through JDTLS and Dape."
          (options (java-kit-jdtls-initialization-options context))
          (environment-prefix
           (when jdtls-home
-            (let* ((environment
-                    (java-kit--environment-with-java-home jdtls-home))
-                   (path (java-kit--environment-value "PATH" environment)))
-              (list "env" (concat "JAVA_HOME=" jdtls-home)
-                    (concat "PATH=" path))))))
+            (cons "env" (java-kit--jdk-environment jdtls-home)))))
     (unless launcher
       (user-error "`java-kit-jdtls-command' is empty"))
     (unless (java-kit--command-available-p launcher)

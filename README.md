@@ -28,7 +28,7 @@ Build Maven and Gradle projects, run main classes and JUnit tests, create Java f
 ## Requirements
 
 - Emacs 30.1 or newer
-- Java 21 or newer to launch current JDTLS releases; a project may still use an older, separate JDK
+- A JDK for your project and a JDK that can start your version of JDTLS. [JDTLS 1.64](https://github.com/eclipse-jdtls/eclipse.jdt.ls/blob/v1.64.0/README.md#requirements) lists Java 25 as its minimum.
 - Maven or Gradle unless the project supplies `mvnw` or `gradlew`
 - `unzip` for projects downloaded from remote starter services
 - Dape plus the Microsoft Java Debug JDTLS bundle for debug commands
@@ -90,17 +90,14 @@ java-kit keeps tool, project, and container runtimes separate:
 | Project JDK | `java-kit-project-java-home` | builds, direct runs, Spring Boot, and Dape Main/JUnit debug targets |
 | Container JDK | `java-kit-tomcat-java-home` | Tomcat; nil reuses the project JDK |
 
-Current JDTLS releases require Java 21 or newer, but the project and debug target may remain on Java 8. A Tomcat installation may also require a newer runtime than the WAR it hosts. None of these settings changes Emacs' global `JAVA_HOME` or `PATH`.
-
-Configure a modern tool/container JDK without changing project detection:
+For example, a Java 8 project can use JDK 25 for JDTLS and JDK 21 for Tomcat. Keep JDK 8 installed for builds and runs.
 
 ```emacs-lisp
-(setopt java-kit-jdtls-java-home "/path/to/jdk-21"
-        java-kit-tomcat-java-home "/path/to/jdk-21"
-        java-kit-project-java-home nil)
+(setopt java-kit-jdtls-java-home "/path/to/jdk-25"
+        java-kit-tomcat-java-home "/path/to/jdk-21")
 ```
 
-Typical homes are `/usr/lib/jvm/java-21-openjdk` on Linux and `/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home` on macOS. `java-kit-tomcat-java-home` is optional when Tomcat can use the project JDK.
+Each setting points to a JDK directory containing `bin/java` and `bin/javac`. On macOS this is usually the JDK bundle's `Contents/Home`. Emacs' global `JAVA_HOME` and `PATH` stay unchanged.
 
 For project processes, `java-kit` checks an interactive per-module choice, an explicit customization, `org.gradle.java.home`, then these version declarations in order:
 
@@ -130,7 +127,16 @@ Launcher JVM arguments, initialization options, workspace location, and extensio
         '("/path/to/com.microsoft.java.debug.plugin-VERSION.jar"))
 ```
 
-Each project gets a JDTLS data directory derived from its complete project path, so equal directory basenames do not collide. Project JDK settings are sent to JDTLS without changing the JDK that launches JDTLS.
+Each project has a separate JDTLS workspace, keyed by its full path. java-kit supplies the project JDK as `:settings :java :home` unless you set it explicitly. JDTLS may use a newer JDK on the module's build path. In a Java 8 Maven project, JDTLS 1.64 used JDK 11 for that path while `java-kit-run-main` ran on Java 8.
+
+[JDTLS 1.64](https://github.com/eclipse-jdtls/eclipse.jdt.ls/blob/v1.64.0/CHANGELOG.md) imports the whole workspace by default. To import modules as you open files, enable experimental on-demand import before starting Eglot.
+
+```emacs-lisp
+(setopt java-kit-jdtls-extra-initialization-options
+        '(:settings (:java (:import (:mode "ondemand")))))
+```
+
+If you already have initialization options, add `:import` under `:settings :java`. Set `:mode` to `"full"` to restore full import. Restart an existing session with `M-x eglot-shutdown` and `M-x eglot`.
 
 The Java Debug adapter runs inside JDTLS. Main and JUnit debug sessions launch the application with the project JDK; attach sessions connect to an existing JVM over JDWP. See the [Microsoft Java Debug configuration](https://github.com/microsoft/vscode-java-debug/blob/main/Configuration.md) for launch and attach options.
 
@@ -145,6 +151,8 @@ The Java Debug adapter runs inside JDTLS. Main and JUnit debug sessions launch t
 - `M-x java-kit-project-refresh` asks JDTLS to reload the build file and rebuild its workspace model
 
 Module wrappers take precedence over project-root wrappers, which take precedence over global tools. Commands run from the nearest build-module root while JDTLS workspace identity remains tied to the project root.
+
+Modules with the same name have separate output buffers. In build, main, and JUnit buffers, `M-x recompile` reuses the JDK and environment from the last run in that buffer. Run the java-kit command again to pick up changed settings. Starting a build from a main or JUnit buffer keeps your `compilation-environment` without carrying over run-specific overrides.
 
 Use these options when a project's build needs additional arguments, a different packaging task, or an explicit output file:
 
@@ -228,7 +236,7 @@ Tomcat's runtime JDK is independent from the application's compilation JDK. This
 
 Arch Linux's `tomcat9` package is detected under `/usr/share/tomcat9`; its top-level configuration files are copied from the package's `/etc/tomcat9` target into the project base. The Emacs user must be able to read those files. Arch normally grants this through the `tomcat9` group (`sudo usermod -aG tomcat9 "$USER"`, followed by a new login). Per-Host context descriptors and the package-owned `/var/lib/tomcat9/webapps` are not copied or modified by default.
 
-`java-kit-tomcat-deploy` and `java-kit-tomcat-restart` build the WAR, wait for the managed Tomcat process to stop, clear the managed base's previous deployment, copy the WAR, and start Tomcat. A failed build leaves the running server alone. Switching projects on the same port stops the conflicting java-kit-managed Tomcat. Set `java-kit-tomcat-base` to nil to use `CATALINA_BASE` or the installation home directly.
+`java-kit-tomcat-deploy` and `java-kit-tomcat-restart` check the Tomcat JDK before building. If the build fails or the selected WAR is missing or unreadable, the current server keeps running. Automatic discovery ignores directories and accepts any capitalization of `.war`. Once the WAR is ready, java-kit stops any managed Tomcat sharing the base or port, clears the previous deployment in a managed base, copies the WAR, and starts Tomcat. Set `java-kit-tomcat-base` to nil to use `CATALINA_BASE` or the installation home directly.
 
 Use a prefix argument with Spring Boot run or Tomcat deploy/restart to enable JDWP. `java-kit-app-auto-debug-attach` attaches Dape after the readiness message by default; set it to nil to opt out. `java-kit-dape-attach` can also attach manually to any listening JDWP port through the JDTLS Java Debug adapter.
 
